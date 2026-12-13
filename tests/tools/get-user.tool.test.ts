@@ -950,12 +950,85 @@ describe('hn_get_user username: handles, display names, and blank input', () => 
     });
   });
 
-  it('describes the @ strip and the display-name rejection on username', () => {
+  it('describes the @ strip, display-name rejection, and forbidden characters on username', () => {
     const schema = z.toJSONSchema(getUser.input) as {
       properties: Record<string, { description?: string }>;
     };
     expect(schema.properties.username?.description).toBe(
-      'HN username. Case-sensitive. Trimmed, and one leading @ is dropped, so @pg looks up pg. Blank input is rejected, as is a name with whitespace inside it — a display name such as "Paul Graham", not an account name.',
+      'HN username. Case-sensitive. Trimmed, and one leading @ is dropped, so @pg looks up pg. Blank input is rejected, as is a name with whitespace inside it (a display name such as "Paul Graham", not an account name) or a character the HN API rejects (., #, $, [, ], /, or ASCII control characters).',
+    );
+  });
+
+  it.each([
+    ['pg', 'pg'],
+    ['tptacek', 'tptacek'],
+    ['whoishiring', 'whoishiring'],
+    ['Animats', 'Animats'],
+    ['a-b_c', 'a-b_c'],
+    ['@@pg', '@pg'],
+    ['pg@', 'pg@'],
+    ['café', 'café'],
+  ])('accepts valid and non-forbidden username %j as %j', async (raw, expected) => {
+    mockFetchUser.mockResolvedValue({ id: expected, karma: 1, created: 1600000000 });
+
+    const result = await callWith(raw);
+
+    expect(result.isError).toBeFalsy();
+    expect(mockFetchUser).toHaveBeenCalledTimes(1);
+    expect(mockFetchUser).toHaveBeenCalledWith(expected, expect.anything(), expect.any(Number));
+  });
+
+  it.each([
+    ['a.b', '"."', '"."'],
+    ['a#b', '"#"', '"#"'],
+    ['a$b', '"$"', '"$"'],
+    ['a[b', '"["', '"\\["'],
+    ['a]b', '"]"', '"\\]"'],
+    ['a/b', '"/"', '"/"'],
+    ['pg/karma', '"/"', '"/"'],
+    ['@a.b', '"."', '"."'],
+    [' a.b ', '"."', '"."'],
+    ['.', '"."', '"."'],
+    ['#', '"#"', '"#"'],
+    ['@.', '"."', '"."'],
+    ['a\u0000b', 'U+0000', 'U+0000'],
+    ['a\u0001b', 'U+0001', 'U+0001'],
+    ['a\u0008b', 'U+0008', 'U+0008'],
+    ['a\u000eb', 'U+000E', 'U+000E'],
+    ['a\u001fb', 'U+001F', 'U+001F'],
+    ['a\u007fb', 'U+007F', 'U+007F'],
+  ])(
+    'rejects Firebase-forbidden username %j before any upstream call, naming %s on both surfaces',
+    async (username, expectedRaw, expectedContent) => {
+      const { error, text } = failure(await callWith(username));
+
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data?.reason).toBe('invalid_arguments');
+      expect(error.message).toContain(`username: contains ${expectedRaw}`);
+      expect(error.data?.recovery?.hint).toContain(`username: contains ${expectedRaw}`);
+      expect(text).toContain(`username: contains ${expectedContent}`);
+      expect(mockFetchUser).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects interior tab with only the whitespace message, no duplicate forbidden-character issue', async () => {
+    const message =
+      'contains whitespace — HN usernames have none; pass the account name from a by or author field, not a display name.';
+
+    const { error, text } = failure(await callWith('paul\tgraham'));
+
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data?.reason).toBe('invalid_arguments');
+    expect(error.data?.recovery?.hint).toBe(`username: ${message}`);
+    expect(text).toContain(`username: ${message}`);
+    expect(text).not.toContain('U+0009');
+    expect(mockFetchUser).not.toHaveBeenCalled();
+  });
+
+  it('does not blame a username charset error in upstream_rejected when text', () => {
+    const entry = getUser.errors?.find((e) => e.reason === 'upstream_rejected');
+    expect(entry?.when).toBe(
+      'The HN API answered with a 4xx status other than 429 — it rejected the request as built.',
     );
   });
 });

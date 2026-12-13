@@ -1,8 +1,11 @@
 /**
- * @fileoverview Input schema for an HN account name. `hn_get_user`'s `username`
- * and `hn_search_content`'s `author` both read a name the same way: trimmed,
- * one leading `@` dropped, then refused when it is blank or still holds
- * whitespace, which no HN username does.
+ * @fileoverview Input schemas for an HN account name. `hn_get_user`'s `username`
+ * and `hn_search_content`'s `author` share the base normalization: trimmed,
+ * one leading `@` dropped, then refused when blank or still holding whitespace.
+ * `hn_get_user` layers a check for Firebase Realtime Database forbidden path
+ * characters (`.`, `#`, `$`, `[`, `]`, `/`, and non-whitespace ASCII control
+ * characters) because its lookup hits Firebase `/user/<name>.json`, whereas
+ * `hn_search_content` queries Algolia, which safely returns zero hits for them.
  * @module mcp-server/tools/username-input
  */
 
@@ -11,6 +14,43 @@ import { z } from '@cyanheads/mcp-ts-core';
 /** The rejection for a name that holds whitespace after the trim and the `@` strip — a display name, not an account name. */
 export const USERNAME_WHITESPACE_MESSAGE =
   'contains whitespace — HN usernames have none; pass the account name from a by or author field, not a display name.';
+
+/**
+ * First character in `name` that Firebase Realtime Database rejects in a key
+ * (`.`, `#`, `$`, `[`, `]`, `/`, or non-whitespace ASCII control characters
+ * `U+0000`–`U+0008`, `U+000E`–`U+001F`, `U+007F`), or `undefined` when none
+ * appears. `U+0009`–`U+000D` are excluded because `.trim()` strips them at the
+ * edges and `USERNAME_WHITESPACE_MESSAGE` rejects them inside a name.
+ */
+function findFirebaseForbiddenChar(name: string): string | undefined {
+  for (let i = 0; i < name.length; i++) {
+    const code = name.charCodeAt(i);
+    if (
+      code === 0x2e || // .
+      code === 0x23 || // #
+      code === 0x24 || // $
+      code === 0x5b || // [
+      code === 0x5d || // ]
+      code === 0x2f || // /
+      code <= 0x08 ||
+      (code >= 0x0e && code <= 0x1f) ||
+      code === 0x7f
+    ) {
+      return name[i];
+    }
+  }
+  return undefined;
+}
+
+/** Format the rejection message for a Firebase-forbidden character (`U+XXXX` for control characters). */
+function formatFirebaseForbiddenMessage(char: string): string {
+  const code = char.charCodeAt(0);
+  const label =
+    code <= 0x1f || code === 0x7f
+      ? `U+${code.toString(16).toUpperCase().padStart(4, '0')}`
+      : `"${char}"`;
+  return `contains ${label} — HN usernames cannot contain ., #, $, [, ], /, or ASCII control characters; pass the account name from a by or author field.`;
+}
 
 /**
  * An HN account name as a caller writes it. The parsed value is the name to
@@ -30,4 +70,22 @@ export function usernameInput(blankRecovery: string) {
     .overwrite((name) => name.replace(/^@/, ''))
     .min(1, `blank after trimming whitespace and a leading @ — ${blankRecovery}`)
     .refine((name) => !/\s/.test(name), USERNAME_WHITESPACE_MESSAGE);
+}
+
+/**
+ * {@link usernameInput} extended with Firebase Realtime Database key validation
+ * for `hn_get_user`. Rejects `.`, `#`, `$`, `[`, `]`, `/`, and non-whitespace
+ * ASCII control characters before any upstream request, while keeping the
+ * advertised JSON Schema at `{ type: 'string', minLength: 1 }` with no `pattern`.
+ */
+export function firebaseUsernameInput(blankRecovery: string) {
+  return usernameInput(blankRecovery).superRefine((name, ctx) => {
+    const forbidden = findFirebaseForbiddenChar(name);
+    if (forbidden !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        message: formatFirebaseForbiddenMessage(forbidden),
+      });
+    }
+  });
 }

@@ -7,7 +7,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeInline, quoteBody } from '@/mcp-server/tools/markdown-escape.js';
 import { servedAtCap } from '@/mcp-server/tools/served-at-cap.js';
-import { usernameInput } from '@/mcp-server/tools/username-input.js';
+import { firebaseUsernameInput } from '@/mcp-server/tools/username-input.js';
 import {
   CALL_BUDGET_MS,
   decodeHtmlEntities,
@@ -128,7 +128,7 @@ export const getUser = tool('hn_get_user', {
     {
       reason: 'upstream_rejected',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'The HN API answered with a 4xx status other than 429 — it rejected the request as built, which a username outside HN’s charset can cause.',
+      when: 'The HN API answered with a 4xx status other than 429 — it rejected the request as built.',
       recovery: 'Check the input values against this schema; the same input fails identically.',
       thrownBy: 'service',
     },
@@ -185,8 +185,8 @@ export const getUser = tool('hn_get_user', {
     },
   ],
   input: z.object({
-    username: usernameInput('pass an HN username.').describe(
-      'HN username. Case-sensitive. Trimmed, and one leading @ is dropped, so @pg looks up pg. Blank input is rejected, as is a name with whitespace inside it — a display name such as "Paul Graham", not an account name.',
+    username: firebaseUsernameInput('pass an HN username.').describe(
+      'HN username. Case-sensitive. Trimmed, and one leading @ is dropped, so @pg looks up pg. Blank input is rejected, as is a name with whitespace inside it (a display name such as "Paul Graham", not an account name) or a character the HN API rejects (., #, $, [, ], /, or ASCII control characters).',
     ),
     includeSubmissions: z
       .boolean()
