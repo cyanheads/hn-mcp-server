@@ -4,7 +4,7 @@ description: Find the Hacker News thread behind a link, search topics without Al
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -24,7 +24,8 @@ Usernames match case-sensitively on every tool: `Animats` exists, while `animats
 
 ## Gates
 
-- **Find a link's thread with a story search.** A URL query searches comment text too, and comments that paste the link crowd out the submission: for `https://paulgraham.com/greatwork.html` the first six hits were all comments. Search it with the story type. One URL is often submitted many times, each a separate thread: that essay has about 11 story submissions, from 1,008 points and 432 comments down to reposts with a handful of points. Take the one with the most comments, or read several when the question is about reception over time.
+- **Find a link's thread with a story search.** A URL query searches comment text too, and comments that paste the link crowd out the submission: for `https://paulgraham.com/greatwork.html` the first six hits were all comments. Search it with `tags: "story"` (add `searchIn: ["url"]` when stories also link the URL in their body). One URL is often submitted many times, each a separate thread: that essay has about 11 story submissions, from 1,008 points and 432 comments down to reposts with a handful of points. Take the one with the most comments, or read several when the question is about reception over time.
+- **Find a site's submissions with `searchIn: ["url"]` and `tags: "story"`.** Even with the story type, an unrestricted domain query matches Ask HN and text posts that mention the site in their title or body: `simonwillison.net` returned 2 of 20 on-domain stories unrestricted versus 20 of 20 with `searchIn: ["url"]` and `tags: "story"`. It composes with URL-prefix stripping and requires a `query` (filter-only calls with `searchIn` are rejected); comments match only `"text"` because `story_title` and `story_url` are not searchable on the index, and jobs match only `"title"` or `"url"`.
 - **Quote a term to match it exactly.** Algolia's keyword matching is typo-tolerant and matches the last term as a prefix: `kubernetse` returns Kubernetes stories, and `zig` matches "Zigbee". Wrap a term in double quotes to match only that word, and put `-` before a word to exclude it. October 2026 stories for `zig` number "about 595"; for `"zig"`, exactly 31, and `"zig" -devlog` 30. The `<em>` span in `highlights.title` and `highlights.text` shows what actually matched; `highlights.text` is absent under the compact view and on any body Algolia left unhighlighted, which does not mean the body lacks the term. Read `highlights.title` and `matchedWords` where present; on a hit Algolia left unhighlighted `matchedWords` is absent too, so read the body `text` (`view: "full"`).
 - **An estimate is not a count.** Report `totalHits` as a number only when `totalHitsExact` is true, and as "about N" otherwise. An unquoted estimate also counts the fuzzy matches: `rust` by one author is "about 1,633" with off-topic comments among the newest hits, `"rust"` an exact 906.
 - **Relevance is not popularity.** With a query, title matches outrank body-only matches whatever their score: a 57-point story that mentions `"zig"` only in its text ranked below 1-point title matches. For the biggest stories on a topic, set a `minPoints` floor; for the most discussed, a `minComments` floor. Both filter rather than sort, so order the survivors by `points` or `numComments` yourself, and both drop comments and jobs (`minComments` drops poll options too, which carry votes but no comment count) and are rejected with `tags: "comment"` or `"job"`.
