@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.1](changelog/0.7.x/0.7.1.md) — 2026-12-13
+
+hn_search_content gains searchIn field filtering, the launch_hn tag, and a 1,000-hit count cap; hn_get_thread, hn_search_content, and hn_get_stories accept common inputAliases; hn_get_user rejects Firebase-forbidden username characters locally; opt-in usage reports wired on @cyanheads/mcp-ts-core ^0.13.27.
+
 ## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-11-13 · ⚠️ Breaking
 
 The 64,000-byte response budget is gone: pages hold whole records at the caller's count, and hn_get_thread maxComments and hn_search_content count now default to 25 and 10. Feed stories carry rank, omitted items are counted, thread roots report replies and story title, and `@name` usernames resolve.
