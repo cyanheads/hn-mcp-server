@@ -4284,3 +4284,138 @@ describe('hn_get_thread — the per-call time budget', () => {
     expect(getThread.enrichment?.failedIds?.description).toMatch(/time budget/);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Unadvertised id alias for itemId
+// ---------------------------------------------------------------------------
+
+describe('hn_get_thread — id alias for itemId', () => {
+  const story8863: HnItem = {
+    id: 8863,
+    type: 'story',
+    by: 'dhouston',
+    time: 1175714200,
+    title: 'My YC app: Dropbox - Throw away your USB drive',
+    url: 'http://www.getdropbox.com/u/2/screencast.html',
+    score: 111,
+    descendants: 2,
+    kids: [8952, 9224],
+  };
+
+  const reply8952: HnItem = {
+    id: 8952,
+    type: 'comment',
+    by: 'BrandonM',
+    time: 1175786214,
+    text: 'First reply',
+    parent: 8863,
+  };
+
+  const reply9224: HnItem = {
+    id: 9224,
+    type: 'comment',
+    by: 'pg',
+    time: 1175866214,
+    text: 'Second reply',
+    parent: 8863,
+  };
+
+  let hn: ReturnType<typeof createMockHnService>;
+
+  beforeEach(() => {
+    hn = createMockHnService();
+    (getHnService as Mock).mockReturnValue(hn);
+    hn.fetchItem.mockImplementation(async (id: number) => (id === 8863 ? story8863 : null));
+    hn.fetchItems.mockImplementation(
+      async (ids: number[]): Promise<ItemSlot[]> =>
+        ids.map((id) => {
+          if (id === 8952) return { kind: 'item', id, item: reply8952 };
+          if (id === 9224) return { kind: 'item', id, item: reply9224 };
+          return { kind: 'absent', id };
+        }),
+    );
+  });
+
+  function call(input: Record<string, unknown>): Promise<ToolResult> {
+    return runToolContract(getThread, input as never, {
+      context: { errors: getThread.errors },
+    });
+  }
+
+  it('resolves { id: 8863, depth: 0 } identically to { itemId: 8863, depth: 0 } on both surfaces', async () => {
+    const byItemId = await call({ itemId: 8863, depth: 0 });
+    const byId = await call({ id: 8863, depth: 0 });
+
+    expect(byId.isError).toBeFalsy();
+    expect(okStructured(byId)).toEqual(okStructured(byItemId));
+    expect(allText(byId)).toBe(allText(byItemId));
+    expect(hn.fetchItem).toHaveBeenNthCalledWith(1, 8863, expect.anything(), expect.any(Number));
+    expect(hn.fetchItem).toHaveBeenNthCalledWith(2, 8863, expect.anything(), expect.any(Number));
+  });
+
+  it('accepts { id: 8863, cursor } for a matching cursor and rejects a mismatched cursor with invalid_cursor', async () => {
+    const first = okStructured(await call({ itemId: 8863, depth: 1, maxComments: 1 }));
+    expect(commentIds(first)).toEqual([8952]);
+    expect(typeof first.nextCursor).toBe('string');
+
+    const continued = await call({ id: 8863, depth: 1, maxComments: 1, cursor: first.nextCursor });
+    const continuedSc = okStructured(continued);
+    expect(commentIds(continuedSc)).toEqual([9224]);
+    expect(allText(continued)).toContain('Second reply');
+    expect(continuedSc).not.toHaveProperty('nextCursor');
+
+    const foreignCursor = encodeThreadCursor({
+      offset: 1,
+      itemId: 9999,
+      depth: 1,
+      frontier: [{ id: 9224, level: 0, parentId: 9999 }],
+      depthCut: false,
+    });
+    const mismatch = await call({ id: 8863, cursor: foreignCursor });
+    const err = wireError(mismatch);
+    expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(err.data?.reason).toBe('invalid_cursor');
+    expect(allText(mismatch)).toContain('This cursor continues item 9999, not item 8863.');
+  });
+
+  it('rejects { id: 8863, itemId: 1 } with invalid_arguments and the alias collision hint on both surfaces', async () => {
+    const result = await call({ id: 8863, itemId: 1 });
+    const err = wireError(result);
+    const hint = 'id is an alias of itemId; send one of them, not both.';
+
+    expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(err.data?.reason).toBe('invalid_arguments');
+    expect((err.data?.recovery as { hint?: string } | undefined)?.hint).toContain(hint);
+    expect(allText(result)).toContain(hint);
+    expect(hn.fetchItem).not.toHaveBeenCalled();
+  });
+
+  it('rejects an invalid aliased value { id: "abc" } with Validated id as itemId. and data.input.aliased', async () => {
+    const result = await call({ id: 'abc' });
+    const err = wireError(result);
+
+    expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(err.data?.reason).toBe('invalid_arguments');
+    expect((err.data?.recovery as { hint?: string } | undefined)?.hint).toContain(
+      'Validated id as itemId.',
+    );
+    expect(err.data?.input).toMatchObject({
+      aliased: [{ alias: 'id', target: 'itemId' }],
+    });
+    expect(allText(result)).toContain('Validated id as itemId.');
+    expect(hn.fetchItem).not.toHaveBeenCalled();
+  });
+
+  it('keeps the advertised inputSchema byte-identical: itemId required, id absent, additionalProperties false', () => {
+    const schema = z.toJSONSchema(getThread.input, { io: 'input' }) as {
+      additionalProperties?: boolean;
+      properties: Record<string, unknown>;
+      required?: string[];
+    };
+
+    expect(Object.keys(schema.properties)).toEqual(['itemId', 'depth', 'maxComments', 'cursor']);
+    expect(schema.properties).not.toHaveProperty('id');
+    expect(schema.required).toEqual(['itemId']);
+    expect(schema.additionalProperties).toBe(false);
+  });
+});

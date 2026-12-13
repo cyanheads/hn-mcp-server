@@ -650,6 +650,7 @@ export const getThread = tool('hn_get_thread', {
       thrownBy: 'service',
     },
   ],
+  inputAliases: { id: 'itemId' },
   input: z.object({
     itemId: z
       .number()
