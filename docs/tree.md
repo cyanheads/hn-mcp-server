@@ -1,6 +1,6 @@
 # hn-mcp-server - Directory Structure
 
-Generated on: 2026-11-14 07:28:34
+Generated on: 2026-12-13 17:16:26
 
 ```text
 hn-mcp-server/
@@ -211,6 +211,7 @@ hn-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
