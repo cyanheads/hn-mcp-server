@@ -11,7 +11,6 @@ import {
   escapeQuoted,
   quoteBody,
 } from '@/mcp-server/tools/markdown-escape.js';
-import { servedAtCap } from '@/mcp-server/tools/served-at-cap.js';
 import { usernameInput } from '@/mcp-server/tools/username-input.js';
 import {
   dateBoundToEpochMs,
@@ -28,36 +27,37 @@ import type { AlgoliaHighlightValue, AlgoliaHit } from '@/services/hn/types.js';
 /** `count` when the caller omits it. */
 const COUNT_DEFAULT = 10;
 
-/** Most hits one call serves; a larger `count` is served at this cap. */
-const COUNT_CAP = 50;
-
-/** Largest `count` accepted; anything above it is rejected. */
-const COUNT_CEILING = 1000;
-
-/**
- * The recovery for a first hit no page of 50 begins on: the largest count up to
- * the cap whose pages include one starting at that hit, so a caller can resume
- * from exactly there. When that count is under half the cap, covering a cap's
- * worth of hits from there takes three or more calls where pages of 50 take
- * two, so the page of 50 holding the hit is named as well.
- */
-function unalignedHint(firstHit: number): string {
-  let size = COUNT_CAP;
-  while (firstHit % size !== 0) size--;
-  const exact = `Pass count: ${size}, page: ${firstHit / size} to start at the same hit`;
-  if (size * 2 >= COUNT_CAP) return `${exact}.`;
-  const page = Math.floor(firstHit / COUNT_CAP);
-  const start = page * COUNT_CAP;
-  return `${exact}, or count: ${COUNT_CAP}, page: ${page} for hits ${start}–${start + COUNT_CAP - 1}, which include hit ${firstHit}.`;
-}
+/** Largest `count` accepted and served per call (Algolia's 1,000-hit ceiling). */
+const COUNT_CAP = 1000;
 
 /** Algolia serves at most this many hits per search, however many match. */
 const HIT_CEILING = 1000;
 
 /** The content types `tags` accepts. */
-const SEARCH_TAGS = ['story', 'comment', 'poll', 'job', 'ask_hn', 'show_hn', 'front_page'] as const;
+const SEARCH_TAGS = [
+  'story',
+  'comment',
+  'poll',
+  'job',
+  'ask_hn',
+  'show_hn',
+  'launch_hn',
+  'front_page',
+] as const;
 
-/** The item types a hit's `_tags` can name. `ask_hn`, `show_hn`, and `front_page` are further tags on a story. */
+/** The searchable field groups `searchIn` accepts. */
+const SEARCH_IN_FIELDS = ['title', 'url', 'text'] as const;
+
+type SearchInField = (typeof SEARCH_IN_FIELDS)[number];
+
+/** Algolia `restrictSearchableAttributes` values for each `searchIn` field. */
+const SEARCH_IN_ATTRIBUTES: Record<SearchInField, readonly string[]> = {
+  title: ['title'],
+  url: ['url'],
+  text: ['story_text', 'comment_text'],
+};
+
+/** The item types a hit's `_tags` can name. `ask_hn`, `show_hn`, `launch_hn`, and `front_page` are further tags on a story. */
 const HIT_TYPES = ['story', 'comment', 'poll', 'pollopt', 'job'] as const;
 
 type HitType = (typeof HIT_TYPES)[number];
@@ -143,6 +143,10 @@ export function stripUrlPrefix(query: string): { query: string; droppedPrefix?: 
 /** The search as run: the filters set, then sort, count, and view with their defaults. */
 const searchCriteria = z
   .object({
+    searchIn: z
+      .array(z.enum(SEARCH_IN_FIELDS))
+      .optional()
+      .describe('Fields the query was restricted to, deduplicated in order.'),
     tags: z.enum(SEARCH_TAGS).optional().describe('Content-type filter.'),
     author: z
       .string()
@@ -169,13 +173,11 @@ const searchCriteria = z
       .optional()
       .describe('Creation-time window as applied, with only the bounds that were set.'),
     sort: z.enum(['relevance', 'date']).describe('Sort order used.'),
-    count: z
-      .number()
-      .describe('Hits per page sent: count as passed, or 50 when count was above that cap.'),
+    count: z.number().describe('Hits per page sent.'),
     view: z.enum(['full', 'compact']).describe('Projection applied to each hit.'),
   })
   .describe(
-    'The criteria this search ran with: each filter that was set, as sent — author as searched (trimmed, one leading @ dropped), dateRange bounds as the exclusive UTC instants applied — then sort, count, and view, defaults included. Unset filters are absent. The searched query is in query.',
+    'The criteria this search ran with: each filter that was set, as sent — searchIn deduplicated in order, author as searched (trimmed, one leading @ dropped), dateRange bounds as the exclusive UTC instants applied — then sort, count, and view, defaults included. Unset filters are absent. The searched query is in query.',
   );
 
 type SearchCriteria = z.infer<typeof searchCriteria>;
@@ -191,6 +193,7 @@ function renderCriteria(c: SearchCriteria): string {
     c.dateRange.end != null ? `before ${c.dateRange.end}` : null,
   ];
   const parts = [
+    c.searchIn != null ? `searchIn: ${c.searchIn.join(', ')}` : null,
     c.tags != null ? `tags: ${c.tags}` : null,
     c.author != null ? `author: "${escapeQuoted(c.author)}"` : null,
     c.storyId != null ? `storyId: ${c.storyId}` : null,
@@ -208,10 +211,11 @@ function renderCriteria(c: SearchCriteria): string {
 function appliedFilters(
   input: Pick<
     SearchNoticeFacts,
-    'tags' | 'author' | 'storyId' | 'minPoints' | 'minComments' | 'dateRange'
+    'searchIn' | 'tags' | 'author' | 'storyId' | 'minPoints' | 'minComments' | 'dateRange'
   >,
 ): string[] {
   const filters: string[] = [];
+  if (input.searchIn?.length) filters.push('searchIn');
   if (input.tags) filters.push('tags');
   if (input.author) filters.push('author');
   if (input.storyId != null) filters.push('storyId');
@@ -230,15 +234,11 @@ export interface SearchNoticeFacts {
   droppedPrefix?: string | undefined;
   minComments?: number | undefined;
   minPoints?: number | undefined;
-  /**
-   * The caller's count and page when count was above the per-call cap. The
-   * search then ran at `count` (the cap) and `page` (the page at the cap where
-   * the requested page starts), which the other facts describe.
-   */
-  overCap?: { count: number; page: number } | undefined;
   page: number;
   /** The query sent to Algolia; absent for a filter-only search. */
   query?: string | undefined;
+  /** Fields the query was restricted to; absent when all fields were searched. */
+  searchIn?: readonly SearchInField[] | undefined;
   /** Hits on this page. */
   shown: number;
   storyId?: number | undefined;
@@ -301,10 +301,7 @@ function pageStateSentence(facts: SearchNoticeFacts): string | undefined {
 }
 
 /**
- * Sentences an input calls for, in input order: query, tags, author, storyId,
- * then count when it was above the per-call cap — said when hits remain past
- * the served page, or when the served page is numbered differently from the
- * one requested.
+ * Sentences an input calls for, in input order: query, tags, author, storyId.
  */
 function causeSentences(facts: SearchNoticeFacts): string[] {
   const emptyFirstPage = facts.shown === 0 && facts.page === 0;
@@ -337,25 +334,15 @@ function causeSentences(facts: SearchNoticeFacts): string[] {
       "storyId must be a story or poll root id — take it from hits[].storyId, a poll hit's own id (poll hits carry no storyId), or hn_get_thread: the root item's id, or its item.storyId when the root is a comment. A comment id matches nothing.",
     );
   }
-  const { overCap } = facts;
-  const morePages = facts.shown > 0 && facts.page + 1 < facts.totalPages;
-  if (overCap && (morePages || overCap.page > 0)) {
-    sentences.push(servedAtCap('count', overCap.count, facts.count));
-    if (overCap.page > 0) {
-      sentences.push(
-        `Page ${overCap.page} at count ${overCap.count} starts at the same hit as page ${facts.page} at count ${facts.count}, the page served.`,
-      );
-    }
-  }
   return sentences;
 }
 
 /**
  * Compose the one `notice` string every search writes. `notice` is last-wins,
  * so each source goes through here: the page-state sentence first, then the
- * cause sentences in input order — query, tags, author, storyId, count. None
- * replaces another. Undefined when nothing applies — the last page of an
- * uncapped, non-empty search.
+ * cause sentences in input order — query, tags, author, storyId. None replaces
+ * another. Undefined when nothing applies — the last page of an uncapped,
+ * non-empty search.
  */
 export function composeSearchNotice(facts: SearchNoticeFacts): string | undefined {
   const sentences = [pageStateSentence(facts), ...causeSentences(facts)].filter(
@@ -428,7 +415,7 @@ const searchHit = z
       .enum(HIT_TYPES)
       .optional()
       .describe(
-        'Item type: story (Ask HN, Show HN, and front-page stories included), comment, poll, pollopt (one option of a poll), or job. Absent when the search record names no type.',
+        'Item type: story (Ask HN, Show HN, Launch HN, and front-page stories included), comment, poll, pollopt (one option of a poll), or job. Absent when the search record names no type.',
       ),
     title: z.string().optional().describe('Item title (present for stories, polls, and jobs).'),
     url: z.string().optional().describe('External link URL.'),
@@ -624,9 +611,17 @@ function formatSearch(result: SearchOutput) {
 
 export const searchHn = tool('hn_search_content', {
   description:
-    'Search Hacker News stories, comments, polls, and jobs via Algolia — by keyword, by filters alone, or both. Filterable by content type, author, parent story, date range, minimum points, and minimum comment count.',
+    'Search Hacker News stories, comments, polls, and jobs via Algolia — by keyword (optionally restricted to title, URL, or body text), by filters alone, or both. Filterable by content type, author, parent story, date range, minimum points, and minimum comment count.',
   annotations: { readOnlyHint: true },
   errors: [
+    {
+      reason: 'search_in_requires_query',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'searchIn was supplied without a query, where Algolia would silently ignore it.',
+      recovery:
+        'Pass a query to search within those fields, or omit searchIn for a filter-only search.',
+      severity: 'notice',
+    },
     {
       reason: 'missing_query_or_filter',
       code: JsonRpcErrorCode.InvalidParams,
@@ -648,7 +643,7 @@ export const searchHn = tool('hn_search_content', {
       code: JsonRpcErrorCode.InvalidParams,
       when: 'minPoints was combined with tags "comment" or "job", record types Algolia stores without points.',
       recovery:
-        'Drop minPoints to search comments or jobs, or search a scored type (story, poll, ask_hn, show_hn, front_page) to filter by points.',
+        'Drop minPoints to search comments or jobs, or search a scored type (story, poll, ask_hn, show_hn, launch_hn, front_page) to filter by points.',
       severity: 'notice',
     },
     {
@@ -656,15 +651,7 @@ export const searchHn = tool('hn_search_content', {
       code: JsonRpcErrorCode.InvalidParams,
       when: 'minComments was combined with tags "comment" or "job", record types Algolia stores without a comment count.',
       recovery:
-        'Drop minComments to search comments or jobs, or search a type with a comment count (story, poll, ask_hn, show_hn, front_page) to filter by comments.',
-      severity: 'notice',
-    },
-    {
-      reason: 'count_page_unaligned',
-      code: JsonRpcErrorCode.InvalidParams,
-      when: 'count was above the per-call cap of 50 with a page whose first hit (page × count) begins no page of 50 hits, so the requested page cannot be served from its start at the cap.',
-      recovery:
-        'Pass a count of 50 or less with page counted in that count; the error names a count and page that start at the same hit and, when that count is under 25, the page of 50 that holds the hit.',
+        'Drop minComments to search comments or jobs, or search a type with a comment count (story, poll, ask_hn, show_hn, launch_hn, front_page) to filter by comments.',
       severity: 'notice',
     },
     {
@@ -720,11 +707,21 @@ export const searchHn = tool('hn_search_content', {
       .describe(
         'Search terms. Supports simple keywords — Algolia handles stemming and relevance, and a hit must contain every term. Matching is typo-tolerant and the last term also matches as a prefix (zig matches Zigbee); wrap a term in double quotes to match it exactly ("zig"), or put - before one to exclude it ("zig" -devlog). Trimmed before searching; blank or whitespace-only input is rejected. To find discussions of a page, pass its URL alone: a query with no spaces that starts with http://, https://, or www. is searched without that prefix, so submissions under either scheme, with or without www., all match. Omit for a filter-only search, which needs at least one of tags, author, storyId, minPoints, minComments, or a dateRange bound.',
       ),
+    searchIn: z
+      .array(z.enum(SEARCH_IN_FIELDS))
+      .min(
+        1,
+        'pass at least one field ("title", "url", "text"), or omit searchIn to search all fields.',
+      )
+      .optional()
+      .describe(
+        'Restrict keyword matching to specific fields: "title" (item title), "url" (submitted link URL), or "text" (story_text and comment_text). Omit to search all fields. Requires query — filter-only searches with searchIn are rejected. Pair searchIn ["url"] with tags "story" to find submissions from a domain without matching stories that merely link it in their body. story_title and story_url are not searchable on the HN index, so comments match only "text" ("title" or "url" with tags "comment" returns 0 hits), and jobs match only "title" or "url" (job descriptions are not searched).',
+      ),
     tags: z
       .enum(SEARCH_TAGS)
       .optional()
       .describe(
-        'Filter results by content type: "story", "comment", "poll", or "job", or the story subsets "ask_hn", "show_hn", and "front_page". "front_page" is the HN front page right now (about 30 stories); no filter selects stories from past front pages. The nearest proxy is "story" with dateRange and minPoints — without a query, the default relevance sort ranks by points. Omit to search all types, which also returns poll options (type "pollopt"): records with only an id, author, vote count, and date — hn_get_thread reads an option\'s text and poll.',
+        'Filter results by content type: "story", "comment", "poll", or "job", or the story subsets "ask_hn", "show_hn", "launch_hn", and "front_page". "front_page" is the HN front page right now (about 30 stories); no filter selects stories from past front pages. The nearest proxy is "story" with dateRange and minPoints — without a query, the default relevance sort ranks by points. Omit to search all types, which also returns poll options (type "pollopt"): records with only an id, author, vote count, and date — hn_get_thread reads an option\'s text and poll.',
       ),
     author: usernameInput('omit author to search all authors.')
       .optional()
@@ -762,7 +759,7 @@ export const searchHn = tool('hn_search_content', {
       .min(0)
       .optional()
       .describe(
-        'Minimum score. Applies to stories and polls, including the ask_hn, show_hn, and front_page subsets. Comments and jobs carry no points in the search index, so any minPoints excludes them — combining it with tags "comment" or "job" is rejected.',
+        'Minimum score. Applies to stories and polls, including the ask_hn, show_hn, launch_hn, and front_page subsets. Comments and jobs carry no points in the search index, so any minPoints excludes them — combining it with tags "comment" or "job" is rejected.',
       ),
     minComments: z
       .number()
@@ -770,16 +767,16 @@ export const searchHn = tool('hn_search_content', {
       .min(0)
       .optional()
       .describe(
-        'Minimum comment count. Applies to stories and polls, including the ask_hn, show_hn, and front_page subsets. Any minComments, 0 included, excludes comments, jobs, and poll options, which carry no comment count in the search index, so an untagged search returns only stories and polls — combining it with tags "comment" or "job" is rejected.',
+        'Minimum comment count. Applies to stories and polls, including the ask_hn, show_hn, launch_hn, and front_page subsets. Any minComments, 0 included, excludes comments, jobs, and poll options, which carry no comment count in the search index, so an untagged search returns only stories and polls — combining it with tags "comment" or "job" is rejected.',
       ),
     count: z
       .number()
       .int()
       .min(1)
-      .max(COUNT_CEILING)
+      .max(COUNT_CAP)
       .default(COUNT_DEFAULT)
       .describe(
-        `Number of results to return, at most ${COUNT_CAP} per call. A larger value is served at ${COUNT_CAP}: the search runs at count ${COUNT_CAP} from the hit where the requested page starts, and the notice names the count and page to pass next. With page above 0, that hit (page × count) must begin a page of ${COUNT_CAP} hits.`,
+        `Number of results to return per page (1–${COUNT_CAP}). Algolia serves at most 1,000 hits per search, so count: ${COUNT_CAP} on page 0 returns the entire reachable result set in one call. Pair large counts with view "compact" to keep payloads small.`,
       ),
     page: z
       .number()
@@ -794,6 +791,13 @@ export const searchHn = tool('hn_search_content', {
         'How much of each hit to return. "full" includes every field. "compact" omits the two body-text fields — `text` and `highlights.text` — which together can repeat a long comment twice per hit; everything else (id, title, url, domain, author, points, comment count, timestamp, parent story, parentId, storyUrl, title highlight, matchedWords) is unchanged. Use "compact" to scan many results, then pass a hit id to hn_get_thread to read the body you skipped.',
       ),
   }),
+  inputAliases: {
+    limit: 'count',
+    hitsPerPage: 'count',
+    numResults: 'count',
+    type: 'tags',
+    content_type: 'tags',
+  },
   output: searchOutput,
 
   enrichment: {
@@ -809,11 +813,7 @@ export const searchHn = tool('hn_search_content', {
       .describe(
         'True when totalHits is an exact count, false when it is an estimate, as it is for keyword searches and broad filter-only searches. Absent when Algolia does not say, and on a page past the 1,000-hit ceiling, where totalHits reads 0.',
       ),
-    page: z
-      .number()
-      .describe(
-        'Current page number (0-indexed), in pages of criteria.count hits. When count was above the per-call cap, the page of 50 where the requested page starts.',
-      ),
+    page: z.number().describe('Current page number (0-indexed), in pages of criteria.count hits.'),
     totalPages: z
       .number()
       .describe(
@@ -832,12 +832,7 @@ export const searchHn = tool('hn_search_content', {
         'True when more pages remain after this one (page + 1 < totalPages). Absent on the last page Algolia serves.',
       ),
     shown: z.number().optional().describe('Number of hits returned.'),
-    cap: z
-      .number()
-      .optional()
-      .describe(
-        `The count value served: as passed, or ${COUNT_CAP} when count was above that cap.`,
-      ),
+    cap: z.number().optional().describe('Hits per page served (same as criteria.count).'),
     notice: z
       .string()
       .optional()
@@ -878,6 +873,13 @@ export const searchHn = tool('hn_search_content', {
       );
     }
 
+    if (input.searchIn && input.query == null) {
+      throw ctx.fail(
+        'search_in_requires_query',
+        'searchIn restricts which fields a query matches, so it cannot be used without a query.',
+      );
+    }
+
     const filters = appliedFilters(input);
     if (input.query == null && filters.length === 0) {
       throw ctx.fail(
@@ -886,22 +888,14 @@ export const searchHn = tool('hn_search_content', {
       );
     }
 
-    /** Above the cap, the search runs at the cap from the hit where the requested page starts. */
-    const overCap = input.count > COUNT_CAP ? { count: input.count, page: input.page } : undefined;
-    const firstHit = input.page * input.count;
-    if (overCap && firstHit % COUNT_CAP !== 0) {
-      throw ctx.fail(
-        'count_page_unaligned',
-        `count ${input.count} is above the per-call cap of ${COUNT_CAP}, and page ${input.page} at count ${input.count} starts after ${firstHit} hits, where no page of ${COUNT_CAP} hits begins.`,
-        { count: input.count, page: input.page, recovery: { hint: unalignedHint(firstHit) } },
-      );
-    }
-
+    const searchIn = input.searchIn ? Array.from(new Set(input.searchIn)) : undefined;
+    const restrictSearchableAttributes = searchIn?.flatMap((field) => SEARCH_IN_ATTRIBUTES[field]);
     const searched = input.query == null ? undefined : stripUrlPrefix(input.query);
     const params = {
       ...input,
       ...(searched && { query: searched.query }),
-      ...(overCap && { count: COUNT_CAP, page: firstHit / COUNT_CAP }),
+      ...(searchIn && { searchIn }),
+      ...(restrictSearchableAttributes && { restrictSearchableAttributes }),
     };
     const hn = getHnService();
     const result = await hn.search(params, ctx);
@@ -924,6 +918,7 @@ export const searchHn = tool('hn_search_content', {
     const bounds = params.dateRange ? dateRangeToEpochSeconds(params.dateRange) : {};
     ctx.enrich({
       criteria: {
+        ...(searchIn && { searchIn }),
         ...(params.tags != null && { tags: params.tags }),
         ...(params.author != null && { author: params.author }),
         ...(params.storyId != null && { storyId: params.storyId }),
@@ -954,7 +949,6 @@ export const searchHn = tool('hn_search_content', {
       totalHits,
       totalHitsExact,
       totalPages,
-      overCap,
     });
     if (notice) ctx.enrich.notice(notice);
 

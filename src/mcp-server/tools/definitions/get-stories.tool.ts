@@ -113,6 +113,9 @@ export const getStories = tool('hn_get_stories', {
         'Number of stories to skip from the start of the feed. Use with count for pagination.',
       ),
   }),
+  inputAliases: {
+    limit: 'count',
+  },
   output: z.object({
     stories: z
       .array(

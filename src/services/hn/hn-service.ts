@@ -800,11 +800,14 @@ export class HnService {
   /**
    * Search HN via Algolia. Throws on upstream failure after retries. An omitted
    * `query` sends no `query` param, making a filter-only search; the tags are
-   * comma-joined, which Algolia ANDs. Both date bounds are exclusive.
+   * comma-joined, which Algolia ANDs. Both date bounds are exclusive. When
+   * `restrictSearchableAttributes` is non-empty, it is comma-joined onto
+   * Algolia's `restrictSearchableAttributes` param.
    */
   search(
     params: {
       query?: string | undefined;
+      restrictSearchableAttributes?: readonly string[] | undefined;
       tags?: string | undefined;
       author?: string | undefined;
       storyId?: number | undefined;
@@ -821,6 +824,12 @@ export class HnService {
     const url = new URL(`${ALGOLIA_API}/${endpoint}`);
 
     if (params.query != null) url.searchParams.set('query', params.query);
+    if (params.restrictSearchableAttributes?.length) {
+      url.searchParams.set(
+        'restrictSearchableAttributes',
+        params.restrictSearchableAttributes.join(','),
+      );
+    }
     url.searchParams.set('hitsPerPage', String(params.count));
     url.searchParams.set('page', String(params.page));
 

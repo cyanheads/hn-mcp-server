@@ -1743,6 +1743,38 @@ describe('HnService.search URL construction', () => {
     ].filter((f) => f != null);
     expect(url.searchParams.get('numericFilters')).toBe(sent.join(','));
   });
+
+  it('sends launch_hn in tags param', async () => {
+    const url = await requestedUrl({ query: undefined, tags: 'launch_hn' });
+    expect(url.searchParams.has('query')).toBe(false);
+    expect(url.searchParams.get('tags')).toBe('launch_hn');
+  });
+
+  it.each([
+    [['url'], 'url'],
+    [['story_text', 'comment_text'], 'story_text,comment_text'],
+    [['title', 'url', 'story_text', 'comment_text'], 'title,url,story_text,comment_text'],
+  ])(
+    'sends restrictSearchableAttributes %j as %j',
+    async (restrictSearchableAttributes, expected) => {
+      const url = await requestedUrl({
+        query: 'simonwillison.net',
+        restrictSearchableAttributes,
+      });
+      expect(url.searchParams.get('restrictSearchableAttributes')).toBe(expected);
+    },
+  );
+
+  it('omits restrictSearchableAttributes when undefined or empty', async () => {
+    const omitted = await requestedUrl({ query: 'rust' });
+    expect(omitted.searchParams.has('restrictSearchableAttributes')).toBe(false);
+
+    const empty = await requestedUrl({
+      query: 'rust',
+      restrictSearchableAttributes: [],
+    });
+    expect(empty.searchParams.has('restrictSearchableAttributes')).toBe(false);
+  });
 });
 
 // ---------------------------------------------------------------------------

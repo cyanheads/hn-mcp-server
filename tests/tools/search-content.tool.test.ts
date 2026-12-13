@@ -909,6 +909,7 @@ describe('hn_search_content input validation', () => {
     expect(searchHn.input.parse({ query: 'test', tags: 'comment' }).tags).toBe('comment');
     expect(searchHn.input.parse({ query: 'test', tags: 'ask_hn' }).tags).toBe('ask_hn');
     expect(searchHn.input.parse({ query: 'test', tags: 'show_hn' }).tags).toBe('show_hn');
+    expect(searchHn.input.parse({ query: 'test', tags: 'launch_hn' }).tags).toBe('launch_hn');
     expect(searchHn.input.parse({ query: 'test', tags: 'front_page' }).tags).toBe('front_page');
   });
 
@@ -1548,7 +1549,7 @@ describe('hn_search_content minPoints on unscored types', () => {
     },
   );
 
-  it.each(['story', 'poll', 'ask_hn', 'show_hn', 'front_page'])(
+  it.each(['story', 'poll', 'ask_hn', 'show_hn', 'launch_hn', 'front_page'])(
     'still sends minPoints for tags %j',
     async (tags) => {
       mockSearch.mockResolvedValue(algoliaResponse());
@@ -1637,7 +1638,7 @@ describe('hn_search_content minComments', () => {
     const hint = wireError(result).data?.recovery?.hint;
 
     expect(hint).toBe(
-      'Drop minComments to search comments or jobs, or search a type with a comment count (story, poll, ask_hn, show_hn, front_page) to filter by comments.',
+      'Drop minComments to search comments or jobs, or search a type with a comment count (story, poll, ask_hn, show_hn, launch_hn, front_page) to filter by comments.',
     );
     expect(contentText(result)).toContain(hint!);
   });
@@ -1655,23 +1656,28 @@ describe('hn_search_content minComments', () => {
       );
       expect(error.data?.recovery?.hint).toBe(declared!.recovery);
       expect(declared!.recovery).toBe(
-        'Drop minPoints to search comments or jobs, or search a scored type (story, poll, ask_hn, show_hn, front_page) to filter by points.',
+        'Drop minPoints to search comments or jobs, or search a scored type (story, poll, ask_hn, show_hn, launch_hn, front_page) to filter by points.',
       );
       expect(mockSearch).not.toHaveBeenCalled();
     },
   );
 
-  it.each([['story'], ['poll'], ['ask_hn'], ['show_hn'], ['front_page'], [undefined]])(
-    'still sends minComments for tags %j',
-    async (tags) => {
-      mockSearch.mockResolvedValue(algoliaResponse());
+  it.each([
+    ['story'],
+    ['poll'],
+    ['ask_hn'],
+    ['show_hn'],
+    ['launch_hn'],
+    ['front_page'],
+    [undefined],
+  ])('still sends minComments for tags %j', async (tags) => {
+    mockSearch.mockResolvedValue(algoliaResponse());
 
-      const result = await callSearch({ query: 'rust', ...(tags && { tags }), minComments: 0 });
+    const result = await callSearch({ query: 'rust', ...(tags && { tags }), minComments: 0 });
 
-      expect(result.isError).toBeFalsy();
-      expect(sentParams().minComments).toBe(0);
-    },
-  );
+    expect(result.isError).toBeFalsy();
+    expect(sentParams().minComments).toBe(0);
+  });
 
   it('runs { minComments: 300 } alone as a filter-only search, naming it among the filters to relax', async () => {
     mockSearch.mockResolvedValue(algoliaResponse());
@@ -1738,7 +1744,7 @@ describe('hn_search_content minComments', () => {
     const { description } = inputProperty('minComments');
 
     expect(description).toMatch(/stories and polls/);
-    expect(description).toMatch(/ask_hn, show_hn, and front_page/);
+    expect(description).toMatch(/ask_hn, show_hn, launch_hn, and front_page/);
     expect(description).toMatch(/comments, jobs, and poll options/);
     expect(description).toMatch(/excludes/);
     expect(description).toMatch(/"comment" or "job" is rejected/);
@@ -1781,7 +1787,7 @@ describe('hn_search_content pagination notices', () => {
     const notice = structured(result).notice as string;
 
     expect(notice).toBe(
-      'Showing 5 of 76 hits (page 0 of 16). Pass count: 5, page: 1 for more, or keep page: 0 and raise count (max 50).',
+      'Showing 5 of 76 hits (page 0 of 16). Pass count: 5, page: 1 for more, or keep page: 0 and raise count (max 1000).',
     );
     expect(notice).not.toContain('narrow with filters');
     expect(contentText(result)).toContain(notice);
@@ -1946,7 +1952,7 @@ describe('hn_search_content page levers', () => {
     [
       'count 30 on page 0',
       { count: 30 },
-      'Showing 30 of 400 hits (page 0 of 14). Pass count: 30, page: 1 for more, or keep page: 0 and raise count (max 50).',
+      'Showing 30 of 400 hits (page 0 of 14). Pass count: 30, page: 1 for more, or keep page: 0 and raise count (max 1000).',
     ],
     [
       'count 30 on a middle page',
@@ -1956,7 +1962,7 @@ describe('hn_search_content page levers', () => {
     [
       'the default count on page 0',
       {},
-      'Showing 10 of 400 hits (page 0 of 40). Pass page: 1 for more, or keep page: 0 and raise count (max 50).',
+      'Showing 10 of 400 hits (page 0 of 40). Pass page: 1 for more, or keep page: 0 and raise count (max 1000).',
     ],
     [
       'the default count on a middle page',
@@ -1969,14 +1975,14 @@ describe('hn_search_content page levers', () => {
       'Showing 10 of 400 hits (page 2 of 40). Pass page: 3 for more.',
     ],
     [
-      'count at the cap',
+      'count 50 on page 0',
       { count: 50 },
-      'Showing 50 of 400 hits (page 0 of 8). Pass count: 50, page: 1 for more.',
+      'Showing 50 of 400 hits (page 0 of 8). Pass count: 50, page: 1 for more, or keep page: 0 and raise count (max 1000).',
     ],
     [
-      'count above the cap',
+      'count 100 on page 0',
       { count: 100 },
-      'Showing 50 of 400 hits (page 0 of 8). Pass count: 50, page: 1 for more. count 100 is above the per-call cap of 50, so this call served count: 50.',
+      'Showing 100 of 400 hits (page 0 of 4). Pass count: 100, page: 1 for more, or keep page: 0 and raise count (max 1000).',
     ],
   ])(
     'names the next page after %s, with the count it is counted in',
@@ -2077,7 +2083,7 @@ describe('hn_search_content page levers', () => {
         }),
       );
 
-      expect(ids(raised)).toStrictEqual(range(1, 50));
+      expect(ids(raised)).toStrictEqual(range(1, 400));
       expect(ids(raised).slice(0, ids(first).length)).toStrictEqual(ids(first));
     },
   );
@@ -2176,7 +2182,7 @@ describe('composeSearchNotice', () => {
 
     expect(notice).toBe(
       joined(
-        'Showing 5 of 12 hits (page 0 of 3). Pass count: 5, page: 1 for more, or keep page: 0 and raise count (max 50).',
+        'Showing 5 of 12 hits (page 0 of 3). Pass count: 5, page: 1 for more, or keep page: 0 and raise count (max 1000).',
         droppedSentence('https://www.'),
         FRONT_PAGE_SENTENCE,
       ),
@@ -2446,7 +2452,7 @@ describe('hn_search_content totals and capped coverage', () => {
 
     expect(sc).toMatchObject({ truncated: true, shown: 50, cap: 50 });
     expect(sc.notice).toBe(
-      'Showing 50 of about 45558373 hits (page 0 of 20). Pass count: 50, page: 1 for more.',
+      'Showing 50 of about 45558373 hits (page 0 of 20). Pass count: 50, page: 1 for more, or keep page: 0 and raise count (max 1000).',
     );
     expect(contentText(result)).toContain(sc.notice as string);
   });
@@ -2462,7 +2468,7 @@ describe('hn_search_content totals and capped coverage', () => {
     const sc = structured(await callSearch({ query: 'rust', count: 5 }));
 
     expect(sc.notice).toBe(
-      'Showing 5 of 76 hits (page 0 of 16). Pass count: 5, page: 1 for more, or keep page: 0 and raise count (max 50).',
+      'Showing 5 of 76 hits (page 0 of 16). Pass count: 5, page: 1 for more, or keep page: 0 and raise count (max 1000).',
     );
   });
 
@@ -2666,7 +2672,7 @@ describe('hn_search_content URL queries', () => {
     expect(sc).toMatchObject({ truncated: true, shown: 3, cap: 3 });
     expect(notice).toBe(
       joined(
-        'Showing 3 of 11 hits (page 0 of 4). Pass count: 3, page: 1 for more, or keep page: 0 and raise count (max 50).',
+        'Showing 3 of 11 hits (page 0 of 4). Pass count: 3, page: 1 for more, or keep page: 0 and raise count (max 1000).',
         droppedSentence('https://www.'),
       ),
     );
@@ -2876,7 +2882,7 @@ describe('hn_search_content front_page scope', () => {
     expect(sc).toMatchObject({ truncated: true, shown: 5, cap: 5 });
     expect(notice).toBe(
       joined(
-        'Showing 5 of 12 hits (page 0 of 3). Pass count: 5, page: 1 for more, or keep page: 0 and raise count (max 50).',
+        'Showing 5 of 12 hits (page 0 of 3). Pass count: 5, page: 1 for more, or keep page: 0 and raise count (max 1000).',
         FRONT_PAGE_SENTENCE,
       ),
     );
@@ -3131,9 +3137,9 @@ describe('hn_search_content applied criteria', () => {
     expect(description).toMatch(/default/i);
   });
 
-  it('describes cap as the count served, not the per-call cap', () => {
+  it('describes cap as the count served (same as criteria.count)', () => {
     expect(searchHn.enrichment!.cap!.description).toBe(
-      'The count value served: as passed, or 50 when count was above that cap.',
+      'Hits per page served (same as criteria.count).',
     );
   });
 });
@@ -3480,122 +3486,141 @@ describe('hn_search_content comment parentId and storyUrl', () => {
 });
 
 // ---------------------------------------------------------------------------
-// #45 — count above the per-call cap is served at the cap, not rejected
+// #64 — count up to 1,000 served directly (no 50-hit cap or page renumbering)
 // ---------------------------------------------------------------------------
 
-describe('hn_search_content count above the per-call cap', () => {
+describe('hn_search_content count up to 1,000', () => {
   const pageOf = (n: number) =>
     Array.from({ length: n }, (_, i) => ({ ...storyHit, objectID: String(i + 1) }));
 
   /** The params object the handler handed to hn.search on its one call. */
   const sentParams = () => mockSearch.mock.calls[0]![0] as Record<string, unknown>;
 
-  it('serves count: 100 on page 0 as one page of 50, naming count: 50 for the next page', async () => {
+  it('passes { query: "rust", count: 60, page: 1 } directly without clamping or alignment rejection', async () => {
     mockSearch.mockResolvedValue(
-      algoliaResponse({ hits: pageOf(50), nbHits: 600, nbPages: 12, page: 0, hitsPerPage: 50 }),
+      algoliaResponse({ hits: pageOf(60), nbHits: 600, nbPages: 10, page: 1, hitsPerPage: 60 }),
     );
 
-    const result = await callSearch({ query: 'rust', count: 100 });
+    const result = await callSearch({ query: 'rust', count: 60, page: 1 });
     const sc = structured(result);
 
-    expect(sentParams()).toMatchObject({ count: 50, page: 0 });
-    expect(sc.hits).toHaveLength(50);
-    expect(sc).toMatchObject({ page: 0, totalPages: 12, truncated: true, shown: 50, cap: 50 });
-    expect(sc.criteria).toMatchObject({ count: 50 });
+    expect(sentParams()).toMatchObject({ query: 'rust', count: 60, page: 1 });
+    expect(sc.hits).toHaveLength(60);
+    expect(sc).toMatchObject({ page: 1, totalPages: 10, truncated: true, shown: 60, cap: 60 });
+    expect(sc.criteria).toMatchObject({ count: 60 });
     expect(sc.notice).toBe(
-      'Showing 50 of 600 hits (page 0 of 12). Pass count: 50, page: 1 for more. count 100 is above the per-call cap of 50, so this call served count: 50.',
+      'Showing 60 of 600 hits (page 1 of 10). Pass count: 60, page: 2 for more.',
     );
-    const text = contentText(result);
-    expect(text).toContain(sc.notice as string);
-    expect(text).toContain('count: 50 | view: full');
+    expect(contentText(result)).toContain('count: 60 | view: full');
   });
 
-  it('serves {count: 100, page: 2} as hits 200–249 (page 4 at count 50), never hits 100–149', async () => {
+  it('serves count: 1000 on page 0 in a single call with up to 1,000 hits', async () => {
     mockSearch.mockResolvedValue(
-      algoliaResponse({ hits: pageOf(50), nbHits: 600, nbPages: 12, page: 4, hitsPerPage: 50 }),
+      algoliaResponse({
+        hits: pageOf(1000),
+        nbHits: 2500,
+        nbPages: 1,
+        page: 0,
+        hitsPerPage: 1000,
+      }),
     );
 
-    const result = await callSearch({ query: 'rust', count: 100, page: 2 });
+    const result = await callSearch({ query: 'postgres', tags: 'comment', count: 1000 });
     const sc = structured(result);
 
-    expect(sentParams()).toMatchObject({ count: 50, page: 4 });
-    expect(sc).toMatchObject({ page: 4, totalPages: 12, shown: 50, cap: 50 });
-    expect(sc.notice).toBe(
-      'Showing 50 of 600 hits (page 4 of 12). Pass count: 50, page: 5 for more. count 100 is above the per-call cap of 50, so this call served count: 50. Page 2 at count 100 starts at the same hit as page 4 at count 50, the page served.',
-    );
-    expect(contentText(result)).toContain(sc.notice as string);
-  });
-
-  it('serves the 1,000 ceiling on page 0 at the cap', async () => {
-    mockSearch.mockResolvedValue(
-      algoliaResponse({ hits: pageOf(50), nbHits: 600, nbPages: 12, page: 0, hitsPerPage: 50 }),
-    );
-
-    const sc = structured(await callSearch({ tags: 'story', count: 1000 }));
-
-    expect(sentParams()).toMatchObject({ count: 50, page: 0 });
-    expect(sc).toMatchObject({ shown: 50, cap: 50 });
-    expect(sc.notice).toBe(
-      'Showing 50 of 600 hits (page 0 of 12). Pass count: 50, page: 1 for more. count 1000 is above the per-call cap of 50, so this call served count: 50.',
-    );
-  });
-
-  it('maps {count: 1000, page: 1} past the 1,000-hit ceiling and says which page it ran as', async () => {
-    mockSearch.mockResolvedValue(
-      algoliaResponse({ hits: [], nbHits: 0, nbPages: 0, page: 20, hitsPerPage: 50 }),
-    );
-
-    const result = await callSearch({ query: 'a', count: 1000, page: 1 });
-    const sc = structured(result);
-
-    expect(sentParams()).toMatchObject({ count: 50, page: 20 });
+    expect(mockSearch).toHaveBeenCalledTimes(1);
+    expect(sentParams()).toMatchObject({
+      query: 'postgres',
+      tags: 'comment',
+      count: 1000,
+      page: 0,
+    });
+    expect(sc.hits).toHaveLength(1000);
+    expect(sc.criteria).toMatchObject({ count: 1000 });
     expect(sc).not.toHaveProperty('truncated');
     expect(sc.notice).toBe(
-      'Page 20 is past the last page Algolia serves for this search (at most 1,000 hits per search), where totalHits and totalPages read 0. Pass count: 50, page: 0 to start over; if that also returns nothing, the search itself matches nothing. count 1000 is above the per-call cap of 50, so this call served count: 50. Page 1 at count 1000 starts at the same hit as page 20 at count 50, the page served.',
+      'Page 0 is the last page Algolia serves: a search returns at most 1,000 of its matches, and this one matches 2500. Split it into narrower dateRange windows to reach the rest.',
     );
   });
 
-  it('names count: 50 with the last valid page when the mapped page is past the end', async () => {
+  it.each([
+    [100, 1, 100, 10],
+    [150, 6, 100, 7],
+    [250, 1, 250, 4],
+    [300, 1, 300, 4],
+  ])(
+    'passes previously-capped { count: %i, page: %i } directly without renumbering',
+    async (count, page, returnedCount, nbPages) => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({
+          hits: pageOf(returnedCount),
+          nbHits: 2000,
+          nbPages,
+          page,
+          hitsPerPage: count,
+        }),
+      );
+
+      const sc = structured(await callSearch({ query: 'rust', count, page }));
+
+      expect(sentParams()).toMatchObject({ count, page });
+      expect(sc.page).toBe(page);
+      expect(sc.criteria).toMatchObject({ count });
+      expect(sc.notice ?? '').not.toContain('above the per-call cap');
+    },
+  );
+
+  it('lands { count: 100, page: 10 } (firstHit 1000) on the past-ceiling notice', async () => {
     mockSearch.mockResolvedValue(
-      algoliaResponse({ hits: [], nbHits: 120, nbPages: 3, page: 6, hitsPerPage: 50 }),
+      algoliaResponse({ hits: [], nbHits: 0, nbPages: 0, page: 10, hitsPerPage: 100 }),
     );
 
-    const sc = structured(await callSearch({ query: 'lisp', count: 100, page: 3 }));
+    const sc = structured(await callSearch({ query: 'rust', count: 100, page: 10 }));
 
-    expect(sentParams()).toMatchObject({ count: 50, page: 6 });
+    expect(sentParams()).toMatchObject({ count: 100, page: 10 });
+    expect(sc).not.toHaveProperty('truncated');
     expect(sc.notice).toBe(
-      'Page 6 is past the last page of results (120 hits across 3 pages). Pass count: 50, page: 2 for the last page, or count: 50, page: 0 to start over. count 100 is above the per-call cap of 50, so this call served count: 50. Page 3 at count 100 starts at the same hit as page 6 at count 50, the page served.',
+      'Page 10 is past the last page Algolia serves for this search (at most 1,000 hits per search), where totalHits and totalPages read 0. Pass count: 100, page: 0 to start over; if that also returns nothing, the search itself matches nothing.',
     );
   });
 
-  it('names one lever when the mapped page is past the end of a one-page search', async () => {
+  it('adds nothing on page 0 when count: 100 already holds every hit', async () => {
     mockSearch.mockResolvedValue(
-      algoliaResponse({ hits: [], nbHits: 30, nbPages: 1, page: 2, hitsPerPage: 50 }),
-    );
-
-    const result = await callSearch({ query: 'lisp', count: 100, page: 1 });
-    const sc = structured(result);
-
-    expect(sentParams()).toMatchObject({ count: 50, page: 2 });
-    expect(sc.notice).toBe(
-      'Page 2 is past the last page of results (30 hits across 1 page). Pass count: 50, page: 0 for that page. count 100 is above the per-call cap of 50, so this call served count: 50. Page 1 at count 100 starts at the same hit as page 2 at count 50, the page served.',
-    );
-    expect(contentText(result)).toContain(sc.notice as string);
-  });
-
-  it('adds nothing on page 0 when the served page already holds every hit', async () => {
-    mockSearch.mockResolvedValue(
-      algoliaResponse({ hits: pageOf(30), nbHits: 30, nbPages: 1, page: 0, hitsPerPage: 50 }),
+      algoliaResponse({ hits: pageOf(30), nbHits: 30, nbPages: 1, page: 0, hitsPerPage: 100 }),
     );
 
     const sc = structured(await callSearch({ query: 'rust', count: 100 }));
 
-    expect(sentParams()).toMatchObject({ count: 50, page: 0 });
+    expect(sentParams()).toMatchObject({ count: 100, page: 0 });
     expect(sc.hits).toHaveLength(30);
     expect(sc).not.toHaveProperty('truncated');
     expect(sc).not.toHaveProperty('shown');
     expect(sc).not.toHaveProperty('cap');
     expect(sc).not.toHaveProperty('notice');
+  });
+
+  it('offers raise count (max 1000) on page 0 when count < 1000 and drops it at count: 1000', async () => {
+    mockSearch.mockResolvedValueOnce(
+      algoliaResponse({ hits: pageOf(50), nbHits: 400, nbPages: 8, page: 0, hitsPerPage: 50 }),
+    );
+    const sc50 = structured(await callSearch({ query: 'rust', count: 50 }));
+    expect(sc50.notice).toBe(
+      'Showing 50 of 400 hits (page 0 of 8). Pass count: 50, page: 1 for more, or keep page: 0 and raise count (max 1000).',
+    );
+
+    mockSearch.mockResolvedValueOnce(
+      algoliaResponse({
+        hits: pageOf(1000),
+        nbHits: 2000,
+        nbPages: 2,
+        page: 0,
+        hitsPerPage: 1000,
+      }),
+    );
+    const sc1000 = structured(await callSearch({ query: 'rust', count: 1000 }));
+    expect(sc1000.notice).toBe(
+      'Showing 1000 of 2000 hits (page 0 of 2). Pass count: 1000, page: 1 for more.',
+    );
   });
 
   it('rejects count above the 1,000 ceiling before any upstream call', async () => {
@@ -3610,113 +3635,15 @@ describe('hn_search_content count above the per-call cap', () => {
     expect(mockSearch).not.toHaveBeenCalled();
   });
 
-  it.each([
-    [75, 1, 75, 'Pass count: 25, page: 3 to start at the same hit.'],
-    [
-      51,
-      1,
-      51,
-      'Pass count: 17, page: 3 to start at the same hit, or count: 50, page: 1 for hits 50–99, which include hit 51.',
-    ],
-    [120, 3, 360, 'Pass count: 45, page: 8 to start at the same hit.'],
-  ])(
-    'rejects count %i with page %i, whose first hit %i starts no page of 50, naming a count and page that start there',
-    async (count, page, firstHit, hint) => {
-      const result = await callSearch({ query: 'rust', count, page });
-      const error = wireError(result);
+  it('removes count_page_unaligned from errors[]', () => {
+    expect(searchHn.errors!.map((e) => e.reason)).not.toContain('count_page_unaligned');
+  });
 
-      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
-      expect(error.data?.reason).toBe('count_page_unaligned');
-      expect(error.message).toBe(
-        `count ${count} is above the per-call cap of 50, and page ${page} at count ${count} starts after ${firstHit} hits, where no page of 50 hits begins.`,
-      );
-      expect(error.data?.recovery?.hint).toBe(hint);
-      expect(contentText(result)).toContain(hint);
-      expect(mockSearch).not.toHaveBeenCalled();
-    },
-  );
-
-  it.each([
-    [52, 1, 'Pass count: 26, page: 2 to start at the same hit.'],
-    [
-      69,
-      1,
-      'Pass count: 23, page: 3 to start at the same hit, or count: 50, page: 1 for hits 50–99, which include hit 69.',
-    ],
-    [
-      53,
-      1,
-      'Pass count: 1, page: 53 to start at the same hit, or count: 50, page: 1 for hits 50–99, which include hit 53.',
-    ],
-    [
-      997,
-      1,
-      'Pass count: 1, page: 997 to start at the same hit, or count: 50, page: 19 for hits 950–999, which include hit 997.',
-    ],
-  ])(
-    'adds the page of 50 holding the first hit only when the count starting there is under 25 — count %i, page %i',
-    async (count, page, hint) => {
-      const result = await callSearch({ query: 'rust', count, page });
-      const error = wireError(result);
-
-      expect(error.data?.reason).toBe('count_page_unaligned');
-      expect(error.data?.recovery?.hint).toBe(hint);
-      expect(contentText(result)).toContain(hint);
-    },
-  );
-
-  it('advertises the 1,000 ceiling and describes the per-call cap', () => {
+  it('advertises the 1,000 ceiling and describes 1–1000 without a 50-hit cap', () => {
     const count = inputProperty('count') as SchemaNode & { maximum?: number };
     expect(count.maximum).toBe(1000);
     expect(count.description).toBe(
-      'Number of results to return, at most 50 per call. A larger value is served at 50: the search runs at count 50 from the hit where the requested page starts, and the notice names the count and page to pass next. With page above 0, that hit (page × count) must begin a page of 50 hits.',
-    );
-  });
-});
-
-describe('composeSearchNotice — over-cap count', () => {
-  const overCapFacts = {
-    query: 'example.com/a',
-    droppedPrefix: 'https://www.',
-    storyId: 8863,
-    count: 50,
-    overCap: { count: 100, page: 0 },
-  };
-
-  it('appends the over-cap sentence after every other cause', () => {
-    const notice = composeSearchNotice({
-      ...overCapFacts,
-      shown: 50,
-      page: 0,
-      totalHits: 300,
-      totalPages: 6,
-    });
-
-    expect(notice).toBe(
-      joined(
-        'Showing 50 of 300 hits (page 0 of 6). Pass count: 50, page: 1 for more.',
-        droppedSentence('https://www.'),
-        'count 100 is above the per-call cap of 50, so this call served count: 50.',
-      ),
-    );
-  });
-
-  it('leaves the over-cap sentence out of an empty first page, where the cap withheld nothing', () => {
-    const notice = composeSearchNotice({
-      ...overCapFacts,
-      shown: 0,
-      page: 0,
-      totalHits: 0,
-      totalPages: 0,
-    });
-
-    expect(notice).toBe(
-      joined(
-        'Try broader keywords, or relax these filters: storyId.',
-        droppedSentence('https://www.'),
-        FRAGMENTS_SENTENCE,
-        STORY_ID_SENTENCE,
-      ),
+      'Number of results to return per page (1–1000). Algolia serves at most 1,000 hits per search, so count: 1000 on page 0 returns the entire reachable result set in one call. Pair large counts with view "compact" to keep payloads small.',
     );
   });
 });
@@ -3782,7 +3709,7 @@ describe('hn_search_content pages of long bodies', () => {
   }
 
   const NEXT_PAGE =
-    'Showing 3 of 120 hits (page 0 of 40). Pass count: 3, page: 1 for more, or keep page: 0 and raise count (max 50).';
+    'Showing 3 of 120 hits (page 0 of 40). Pass count: 3, page: 1 for more, or keep page: 0 and raise count (max 1000).';
 
   it('serves view "compact" over long bodies exactly as before, on both surfaces', async () => {
     serveHeavyPage();
@@ -4171,5 +4098,372 @@ describe('hn_search_content highlight absence', () => {
 
     expect(hit!.text).toBe('We moved the queue from Redis to Postgres last year.');
     expect(hit).not.toHaveProperty('highlights');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #63 — regression: hn_search_content author keeps accepting Firebase-forbidden chars
+// ---------------------------------------------------------------------------
+
+describe('hn_search_content author non-Firebase charset regression', () => {
+  it.each(['a.b', 'a#b', 'a/b'])(
+    'accepts author %j without local rejection and returns zero hits cleanly',
+    async (author) => {
+      mockSearch.mockResolvedValue(algoliaResponse({ hits: [], nbHits: 0, nbPages: 0 }));
+
+      const result = await callSearch({ author });
+      const sc = structured(result);
+
+      expect(mockSearch).toHaveBeenCalledTimes(1);
+      expect(mockSearch).toHaveBeenCalledWith(
+        expect.objectContaining({ author }),
+        expect.anything(),
+      );
+      expect(sc.hits).toEqual([]);
+      expect(sc.criteria).toMatchObject({ author });
+      expect(contentText(result)).toContain('No results.');
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// #65 — searchIn: restrict searchable attributes
+// ---------------------------------------------------------------------------
+
+describe('hn_search_content searchIn', () => {
+  const sentParams = () => mockSearch.mock.calls[0]![0] as Record<string, unknown>;
+
+  it.each([
+    [['title'], ['title'], ['title'], 'searchIn: title'],
+    [['url'], ['url'], ['url'], 'searchIn: url'],
+    [['text'], ['story_text', 'comment_text'], ['text'], 'searchIn: text'],
+    [['url', 'url'], ['url'], ['url'], 'searchIn: url'],
+    [
+      ['title', 'url', 'title', 'text'],
+      ['title', 'url', 'story_text', 'comment_text'],
+      ['title', 'url', 'text'],
+      'searchIn: title, url, text',
+    ],
+  ])(
+    'maps searchIn %j to restrictSearchableAttributes %j and echoes %j on both surfaces',
+    async (searchIn, restrictSearchableAttributes, echoed, trailer) => {
+      mockSearch.mockResolvedValue(algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1 }));
+
+      const result = await callSearch({ query: 'simonwillison.net', tags: 'story', searchIn });
+      const sc = structured(result);
+
+      expect(sentParams().restrictSearchableAttributes).toEqual(restrictSearchableAttributes);
+      expect(sc.criteria).toMatchObject({ searchIn: echoed, tags: 'story' });
+      expect(contentText(result)).toContain(`**criteria:** ${trailer} | tags: story`);
+    },
+  );
+
+  it('omits restrictSearchableAttributes and criteria.searchIn when searchIn is omitted', async () => {
+    mockSearch.mockResolvedValue(algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1 }));
+
+    const result = await callSearch({ query: 'rust' });
+    const sc = structured(result);
+
+    expect(sentParams().restrictSearchableAttributes).toBeUndefined();
+    expect(sc.criteria).not.toHaveProperty('searchIn');
+    expect(contentText(result)).not.toContain('searchIn:');
+  });
+
+  it.each([
+    ['bare searchIn', { searchIn: ['url'] }],
+    ['searchIn with other filters', { tags: 'story', searchIn: ['url'] }],
+  ])(
+    'rejects %s without query as search_in_requires_query before any upstream call',
+    async (_label, input) => {
+      const result = await callSearch(input);
+      const error = wireError(result);
+      const expectedHint =
+        'Pass a query to search within those fields, or omit searchIn for a filter-only search.';
+
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data?.reason).toBe('search_in_requires_query');
+      expect(error.data?.recovery?.hint).toBe(expectedHint);
+      expect(contentText(result)).toContain('search_in_requires_query');
+      expect(contentText(result)).toContain(expectedHint);
+      expect(mockSearch).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects empty searchIn: [] and invalid field names at schema validation', async () => {
+    const emptyResult = await callSearch({ query: 'rust', searchIn: [] });
+    const emptyError = wireError(emptyResult);
+    expect(emptyError.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(emptyError.data?.reason).toBe('invalid_arguments');
+    expect(emptyError.data?.recovery?.hint).toContain('pass at least one field');
+
+    const badResult = await callSearch({ query: 'rust', searchIn: ['story_title'] });
+    expect(wireError(badResult).data?.reason).toBe('invalid_arguments');
+    expect(mockSearch).not.toHaveBeenCalled();
+  });
+
+  it('composes searchIn: ["url"] with stripUrlPrefix on a full URL query', async () => {
+    mockSearch.mockResolvedValue(algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1 }));
+
+    const result = await callSearch({
+      query: 'https://simonwillison.net/2023/Feb/15/bing/',
+      tags: 'story',
+      searchIn: ['url'],
+    });
+    const sc = structured(result);
+
+    expect(sentParams()).toMatchObject({
+      query: 'simonwillison.net/2023/Feb/15/bing/',
+      tags: 'story',
+      restrictSearchableAttributes: ['url'],
+    });
+    expect(sc.query).toBe('simonwillison.net/2023/Feb/15/bing/');
+    expect(sc.criteria).toMatchObject({ searchIn: ['url'] });
+    expect(sc.notice).toContain(droppedSentence('https://'));
+  });
+
+  it('names searchIn among the filters to relax on an empty first page', async () => {
+    mockSearch.mockResolvedValue(algoliaResponse({ hits: [], nbHits: 0, nbPages: 0 }));
+
+    const alone = await callSearch({ query: 'zzz', searchIn: ['url'] });
+    expect(structured(alone).notice).toBe(
+      'Try broader keywords, or relax these filters: searchIn.',
+    );
+    expect(contentText(alone)).toContain('Try broader keywords, or relax these filters: searchIn.');
+
+    const withComment = await callSearch({ query: 'zzz', tags: 'comment', searchIn: ['url'] });
+    expect(structured(withComment).notice).toBe(
+      'Try broader keywords, or relax these filters: searchIn, tags.',
+    );
+  });
+
+  it('populates highlights.matchedWords from url highlights on searchIn: ["url"] hits', async () => {
+    mockSearch.mockResolvedValue(
+      algoliaResponse({
+        hits: [
+          {
+            ...storyHit,
+            url: 'https://simonwillison.net/2026/Nov/1/demo/',
+            _highlightResult: {
+              title: { value: 'Test Story', matchLevel: 'none' as const, matchedWords: [] },
+              url: {
+                value: 'https://<em>simonwillison</em>.<em>net</em>/2026/Nov/1/demo/',
+                matchLevel: 'full' as const,
+                matchedWords: ['simonwillison', 'net'],
+              },
+            },
+          },
+        ],
+        nbHits: 1,
+        nbPages: 1,
+      }),
+    );
+
+    const result = await callSearch({
+      query: 'simonwillison.net',
+      tags: 'story',
+      searchIn: ['url'],
+    });
+    const [hit] = structured(result).hits as Array<{ highlights?: { matchedWords: string[] } }>;
+
+    expect(hit!.highlights).toStrictEqual({ matchedWords: ['simonwillison', 'net'] });
+    expect(contentText(result)).toContain('terms: simonwillison, net');
+  });
+
+  it('advertises searchIn array constraints and documents field scope', () => {
+    const node = inputProperty('searchIn') as SchemaNode & {
+      type?: string;
+      minItems?: number;
+      items?: { enum?: string[] };
+    };
+    expect(node.type).toBe('array');
+    expect(node.minItems).toBe(1);
+    expect(node.items?.enum).toEqual(['title', 'url', 'text']);
+    expect(node.description).toMatch(/story_title/);
+    expect(node.description).toMatch(/comments match only "text"/i);
+    expect(node.description).toMatch(/jobs match only "title" or "url"/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #67 — launch_hn tag
+// ---------------------------------------------------------------------------
+
+describe('hn_search_content launch_hn tag', () => {
+  const launchHit = {
+    ...storyHit,
+    objectID: '46001234',
+    title: 'Launch HN: Acme (YC F26) – Widget compiler',
+    points: 85,
+    num_comments: 42,
+    story_id: 46001234,
+    _tags: ['story', 'author_founder', 'story_46001234', 'launch_hn'],
+  };
+
+  it('accepts tags: "launch_hn" on filter-only and keyword searches with both sort orders', async () => {
+    for (const input of [
+      { tags: 'launch_hn', sort: 'date', dateRange: { start: '2026-11-10' } },
+      { query: 'compiler', tags: 'launch_hn', sort: 'relevance' },
+    ]) {
+      mockSearch.mockResolvedValueOnce(
+        algoliaResponse({ hits: [launchHit], nbHits: 1, nbPages: 1 }),
+      );
+      const result = await callSearch(input);
+      const sc = structured(result);
+      const [hit] = sc.hits as Array<Record<string, unknown>>;
+
+      expect(hit!.type).toBe('story');
+      expect(sc.criteria).toMatchObject({ tags: 'launch_hn' });
+      expect(contentText(result)).toContain('tags: launch_hn');
+    }
+  });
+
+  it('maps launch_hn ahead of story in _tags to type "story"', async () => {
+    mockSearch.mockResolvedValue(
+      algoliaResponse({
+        hits: [{ ...launchHit, _tags: ['launch_hn', 'story', 'author_founder', 'story_46001234'] }],
+        nbHits: 1,
+        nbPages: 1,
+      }),
+    );
+    const [hit] = structured(await callSearch({ tags: 'launch_hn' })).hits as Array<
+      Record<string, unknown>
+    >;
+    expect(hit!.type).toBe('story');
+  });
+
+  it('composes tags: "launch_hn" with minPoints, minComments, and dateRange', async () => {
+    mockSearch.mockResolvedValue(algoliaResponse({ hits: [launchHit], nbHits: 1, nbPages: 1 }));
+
+    const result = await callSearch({
+      tags: 'launch_hn',
+      minPoints: 50,
+      minComments: 10,
+      dateRange: { start: '2026-11-10' },
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockSearch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tags: 'launch_hn',
+        minPoints: 50,
+        minComments: 10,
+        dateRange: { start: '2026-11-10' },
+      }),
+      expect.anything(),
+    );
+  });
+
+  it('names launch_hn alongside ask_hn, show_hn, and front_page in descriptions and recovery hints', () => {
+    expect(inputProperty('tags').description).toMatch(/ask_hn.*show_hn.*launch_hn.*front_page/);
+    expect(inputProperty('minPoints').description).toMatch(
+      /ask_hn, show_hn, launch_hn, and front_page/,
+    );
+    expect(inputProperty('minComments').description).toMatch(
+      /ask_hn, show_hn, launch_hn, and front_page/,
+    );
+    const output = z.toJSONSchema(searchHn.output) as unknown as {
+      properties: { hits: { items: { properties: { type: SchemaNode } } } };
+    };
+    expect(output.properties.hits.items.properties.type.description).toMatch(/Launch HN/);
+
+    const minPointsRecovery = searchHn.errors!.find(
+      (e) => e.reason === 'min_points_unscored_type',
+    )!.recovery;
+    const minCommentsRecovery = searchHn.errors!.find(
+      (e) => e.reason === 'min_comments_unscored_type',
+    )!.recovery;
+    expect(minPointsRecovery).toContain('story, poll, ask_hn, show_hn, launch_hn, front_page');
+    expect(minCommentsRecovery).toContain('story, poll, ask_hn, show_hn, launch_hn, front_page');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #68 — inputAliases: limit/hitsPerPage/numResults -> count, type/content_type -> tags
+// ---------------------------------------------------------------------------
+
+describe('hn_search_content inputAliases', () => {
+  const sentParams = () => mockSearch.mock.calls[0]![0] as Record<string, unknown>;
+
+  it.each([
+    ['limit', { query: 'handwriting font', limit: 5 }, { count: 5 }],
+    ['hitsPerPage', { query: 'rust', hitsPerPage: 25 }, { count: 25 }],
+    ['numResults', { query: 'rust', numResults: 15 }, { count: 15 }],
+    ['type', { query: 'rust', type: 'story' }, { tags: 'story' }],
+    ['content_type', { query: 'rust', content_type: 'comment' }, { tags: 'comment' }],
+    [
+      'limit + content_type together',
+      { query: 'handwriting font', limit: 5, content_type: 'story' },
+      { count: 5, tags: 'story' },
+    ],
+  ])('rewrites %s to canonical keys before calling hn.search', async (_label, input, expected) => {
+    mockSearch.mockResolvedValue(algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1 }));
+
+    const result = await callSearch(input);
+    const sc = structured(result);
+
+    expect(sentParams()).toMatchObject(expected);
+    expect(sc.criteria).toMatchObject(expected);
+  });
+
+  it.each([
+    [
+      'limit + count',
+      { query: 'rust', limit: 5, count: 10 },
+      'limit is an alias of count; send one of them, not both.',
+    ],
+    [
+      'type + tags',
+      { query: 'rust', type: 'story', tags: 'comment' },
+      'type is an alias of tags; send one of them, not both.',
+    ],
+    [
+      'two aliases for count',
+      { query: 'rust', limit: 5, hitsPerPage: 10 },
+      'limit and hitsPerPage are aliases of count; send one of them, not both.',
+    ],
+    [
+      'two aliases for tags',
+      { query: 'rust', type: 'story', content_type: 'comment' },
+      'type and content_type are aliases of tags; send one of them, not both.',
+    ],
+  ])(
+    'rejects collision (%s) with invalid_arguments and alias-collision hint',
+    async (_label, input, hintSubstring) => {
+      const result = await callSearch(input);
+      const error = wireError(result);
+
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data?.reason).toBe('invalid_arguments');
+      expect(error.data?.recovery?.hint).toContain(hintSubstring);
+      expect(contentText(result)).toContain(hintSubstring);
+      expect(mockSearch).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['content_type', { query: 'rust', content_type: 'stories' }, 'Validated content_type as tags.'],
+    ['limit', { query: 'rust', limit: 1001 }, 'Validated limit as count.'],
+  ])(
+    'rejects an invalid value under %s with target schema error and alias note',
+    async (_alias, input, aliasNote) => {
+      const result = await callSearch(input);
+      const error = wireError(result);
+
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data?.reason).toBe('invalid_arguments');
+      expect(error.data?.recovery?.hint).toContain(aliasNote);
+      expect(contentText(result)).toContain(aliasNote);
+      expect(mockSearch).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not advertise alias keys in tools/list inputSchema', () => {
+    const schema = z.toJSONSchema(searchHn.input) as {
+      properties?: Record<string, unknown>;
+    };
+    const keys = Object.keys(schema.properties ?? {});
+    for (const alias of ['limit', 'hitsPerPage', 'numResults', 'type', 'content_type']) {
+      expect(keys).not.toContain(alias);
+    }
   });
 });

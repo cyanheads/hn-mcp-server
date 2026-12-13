@@ -1550,3 +1550,88 @@ describe('getStories — the per-call time budget', () => {
     expect(getStories.enrichment?.failedIds?.description).toMatch(/50-second time budget/);
   });
 });
+
+// ---------------------------------------------------------------------------
+// #68 — inputAliases: limit -> count
+// ---------------------------------------------------------------------------
+
+describe('getStories — inputAliases', () => {
+  const mockService = {
+    fetchFeed: vi.fn<() => Promise<number[]>>(),
+    fetchItems: vi.fn<(ids: number[]) => Promise<ItemSlot[]>>(),
+  };
+
+  const feed50 = Array.from({ length: 50 }, (_, i) => i + 1);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(getHnService).mockReturnValue(mockService as any);
+    mockService.fetchFeed.mockResolvedValue(feed50);
+    mockService.fetchItems.mockImplementation(async (ids) =>
+      slotsOf(ids.map((id) => makeItem({ id }))),
+    );
+  });
+
+  function call(input: Record<string, unknown>): Promise<ToolResult> {
+    return runToolContract(getStories, input as never, {
+      context: { errors: getStories.errors },
+    });
+  }
+
+  it('rewrites limit to count and serves that many stories on both surfaces', async () => {
+    const result = await call({ feed: 'top', limit: 3 });
+    const sc = structured(result);
+
+    expect(mockService.fetchItems).toHaveBeenCalledWith(
+      [1, 2, 3],
+      expect.anything(),
+      expect.any(Number),
+    );
+    expect(sc.stories).toHaveLength(3);
+    expect(sc).toMatchObject({ shown: 3, cap: 3, hasMore: true, truncated: true });
+    expect(contentText(result)).toContain('Showing items 1–3 of 50 in the top feed.');
+  });
+
+  it('rejects limit sent alongside count with invalid_arguments and alias-collision hint', async () => {
+    const result = await call({ feed: 'top', limit: 5, count: 10 });
+    expect(result.isError).toBe(true);
+    const error = (
+      result.structuredContent as {
+        error: { code: number; data?: { reason?: string; recovery?: { hint?: string } } };
+      }
+    ).error;
+
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data?.reason).toBe('invalid_arguments');
+    expect(error.data?.recovery?.hint).toContain(
+      'limit is an alias of count; send one of them, not both.',
+    );
+    expect(contentText(result)).toContain(
+      'limit is an alias of count; send one of them, not both.',
+    );
+    expect(mockService.fetchFeed).not.toHaveBeenCalled();
+  });
+
+  it('rejects an invalid value under limit with count validation error and alias note', async () => {
+    const result = await call({ feed: 'top', limit: 1001 });
+    expect(result.isError).toBe(true);
+    const error = (
+      result.structuredContent as {
+        error: { code: number; data?: { reason?: string; recovery?: { hint?: string } } };
+      }
+    ).error;
+
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data?.reason).toBe('invalid_arguments');
+    expect(error.data?.recovery?.hint).toContain('Validated limit as count.');
+    expect(contentText(result)).toContain('Validated limit as count.');
+    expect(mockService.fetchFeed).not.toHaveBeenCalled();
+  });
+
+  it('does not advertise limit in the tool inputSchema', () => {
+    const schema = z.toJSONSchema(getStories.input) as {
+      properties?: Record<string, unknown>;
+    };
+    expect(Object.keys(schema.properties ?? {})).toEqual(['feed', 'count', 'offset']);
+  });
+});
