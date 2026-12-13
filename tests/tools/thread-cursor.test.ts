@@ -170,6 +170,9 @@ describe('thread cursor — the JSON format earlier releases issued', () => {
     });
   });
 
+  const rawJson = (fields: Record<string, unknown>) =>
+    Buffer.from(JSON.stringify(fields)).toString('base64url');
+
   it.each<[string, Record<string, unknown>]>([
     ['no limit', { offset: 0, itemId: 1, depth: 1, frontier: [[0, 1, 10]] }],
     ['a zero limit', { offset: 0, limit: 0, itemId: 1, depth: 1, frontier: [[0, 1, 10]] }],
@@ -183,7 +186,7 @@ describe('thread cursor — the JSON format earlier releases issued', () => {
     ['a negative ID', { offset: 0, limit: 5, itemId: 1, depth: 1, frontier: [[0, 1, -10]] }],
     ['a generic pagination state', { offset: 0, limit: 10 }],
   ])('rejects %s', (_label, fields) => {
-    expect(decode(json(fields))).toBeUndefined();
+    expect(decode(rawJson(fields))).toBeUndefined();
   });
 
   it('rejects a payload that opens with "{" but is not JSON', () => {
