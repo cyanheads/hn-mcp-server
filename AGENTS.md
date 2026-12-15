@@ -103,11 +103,14 @@ import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 const ServerConfigSchema = z.object({
   concurrencyLimit: z.coerce.number().int().min(1).max(50).default(10)
     .describe('Max concurrent HTTP requests for batch item fetches.'),
+  clampLimits: z.stringbool().default(true)
+    .describe('Serve a size input above its per-call cap at the cap; false rejects it.'),
 });
 let _config: z.infer<typeof ServerConfigSchema> | undefined;
 export function getServerConfig() {
   _config ??= parseEnvConfig(ServerConfigSchema, {
     concurrencyLimit: 'HN_CONCURRENCY_LIMIT',
+    clampLimits: 'HN_CLAMP_LIMITS',
   });
   return _config;
 }
@@ -224,8 +227,8 @@ src/
       hn-service.ts                     # HN Firebase + Algolia API client
       types.ts                          # HN domain types
   mcp-server/
-    tools/markdown-escape.ts           # format() boundary: escape titles, quote bodies
-    tools/served-at-cap.ts             # notice sentence for a size input served at its per-call cap
+    tools/markdown-escape.ts           # format() boundary: escape single-line values, fence bodies
+    tools/size-input.ts                # size inputs (count, submissionCount, maxComments, depth): schema, clamp, per-call-cap notice sentence
     tools/thread-cursor.ts             # hn_get_thread cursor codec: packed frontier, JSON format still decoded
     tools/username-input.ts            # shared input schema for an HN account name: username and author
     tools/definitions/

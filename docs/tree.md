@@ -1,6 +1,6 @@
 # hn-mcp-server - Directory Structure
 
-Generated on: 2026-12-13 17:16:26
+Generated on: 2026-12-15 06:43:04
 
 ```text
 hn-mcp-server/
@@ -159,7 +159,7 @@ hn-mcp-server/
 │   │       │   ├── get-user.tool.ts
 │   │       │   └── search-content.tool.ts
 │   │       ├── markdown-escape.ts
-│   │       ├── served-at-cap.ts
+│   │       ├── size-input.ts
 │   │       ├── thread-cursor.ts
 │   │       └── username-input.ts
 │   ├── services/
@@ -174,7 +174,8 @@ hn-mcp-server/
 │   │   ├── cpu-time.test.ts
 │   │   ├── cpu-time.ts
 │   │   ├── hn-api-stub.test.ts
-│   │   └── hn-api-stub.ts
+│   │   ├── hn-api-stub.ts
+│   │   └── strict-limits.ts
 │   ├── scripts/
 │   │   └── bundle-agent-docs.test.ts
 │   ├── services/
@@ -186,6 +187,7 @@ hn-mcp-server/
 │       ├── get-user.tool.test.ts
 │       ├── markdown-escape.test.ts
 │       ├── search-content.tool.test.ts
+│       ├── size-input.test.ts
 │       ├── thread-cursor.test.ts
 │       ├── upstream-text-rendering.test.ts
 │       └── username-input.test.ts
