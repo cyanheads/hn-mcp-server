@@ -5,13 +5,15 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import {
   escapeHighlight,
   escapeInline,
   escapeQuoted,
   quoteBody,
 } from '@/mcp-server/tools/markdown-escape.js';
-import { usernameInput } from '@/mcp-server/tools/username-input.js';
+import { clampSize, sizeInput } from '@/mcp-server/tools/size-input.js';
+import { searchAuthorInput } from '@/mcp-server/tools/username-input.js';
 import {
   dateBoundToEpochMs,
   dateRangeToEpochSeconds,
@@ -27,11 +29,11 @@ import type { AlgoliaHighlightValue, AlgoliaHit } from '@/services/hn/types.js';
 /** `count` when the caller omits it. */
 const COUNT_DEFAULT = 10;
 
-/** Largest `count` accepted and served per call (Algolia's 1,000-hit ceiling). */
-const COUNT_CAP = 1000;
-
 /** Algolia serves at most this many hits per search, however many match. */
 const HIT_CEILING = 1000;
+
+/** Most hits one call serves: every hit Algolia does. */
+const COUNT_CAP = HIT_CEILING;
 
 /** The content types `tags` accepts. */
 const SEARCH_TAGS = [
@@ -44,6 +46,9 @@ const SEARCH_TAGS = [
   'launch_hn',
   'front_page',
 ] as const;
+
+/** The filters that let a search run without a query, as the descriptions and errors name them. */
+const FILTER_LIST = 'tags, author, storyId, minPoints, minComments, or a dateRange bound';
 
 /** The searchable field groups `searchIn` accepts. */
 const SEARCH_IN_FIELDS = ['title', 'url', 'text'] as const;
@@ -228,7 +233,10 @@ function appliedFilters(
 /** What the search notice is composed from: the inputs as searched, and the page Algolia returned. */
 export interface SearchNoticeFacts {
   author?: string | undefined;
+  /** The count the search ran at, which is the cap when the caller asked for more. */
   count: number;
+  /** The sentence for a count above its per-call cap. */
+  countOverCap?: string | undefined;
   dateRange?: { start?: string | undefined; end?: string | undefined } | undefined;
   /** The URL prefix dropped from the caller's query before searching. */
   droppedPrefix?: string | undefined;
@@ -301,7 +309,8 @@ function pageStateSentence(facts: SearchNoticeFacts): string | undefined {
 }
 
 /**
- * Sentences an input calls for, in input order: query, tags, author, storyId.
+ * Sentences an input calls for, in input order: query, tags, author, storyId,
+ * count.
  */
 function causeSentences(facts: SearchNoticeFacts): string[] {
   const emptyFirstPage = facts.shown === 0 && facts.page === 0;
@@ -334,15 +343,16 @@ function causeSentences(facts: SearchNoticeFacts): string[] {
       "storyId must be a story or poll root id — take it from hits[].storyId, a poll hit's own id (poll hits carry no storyId), or hn_get_thread: the root item's id, or its item.storyId when the root is a comment. A comment id matches nothing.",
     );
   }
+  if (facts.countOverCap) sentences.push(facts.countOverCap);
   return sentences;
 }
 
 /**
  * Compose the one `notice` string every search writes. `notice` is last-wins,
  * so each source goes through here: the page-state sentence first, then the
- * cause sentences in input order — query, tags, author, storyId. None replaces
- * another. Undefined when nothing applies — the last page of an uncapped,
- * non-empty search.
+ * cause sentences in input order — query, tags, author, storyId, count. None
+ * replaces another. Undefined when nothing applies — the last page of an
+ * uncapped, non-empty search.
  */
 export function composeSearchNotice(facts: SearchNoticeFacts): string | undefined {
   const sentences = [pageStateSentence(facts), ...causeSentences(facts)].filter(
@@ -417,7 +427,12 @@ const searchHit = z
       .describe(
         'Item type: story (Ask HN, Show HN, Launch HN, and front-page stories included), comment, poll, pollopt (one option of a poll), or job. Absent when the search record names no type.',
       ),
-    title: z.string().optional().describe('Item title (present for stories, polls, and jobs).'),
+    title: z
+      .string()
+      .optional()
+      .describe(
+        'Item title. Present for stories, polls, and jobs, unless the search record carries none.',
+      ),
     url: z.string().optional().describe('External link URL.'),
     domain: z
       .string()
@@ -425,10 +440,22 @@ const searchHit = z
       .describe(
         'Bare hostname derived from url (e.g. "github.com", with leading "www." stripped). Absent when url is missing or unparseable.',
       ),
-    author: z.string().describe('Author username.'),
+    author: z
+      .string()
+      .optional()
+      .describe('Author username. Absent when the search record names no author.'),
     points: z.number().optional().describe('Score/upvotes.'),
     numComments: z.number().optional().describe('Comment count.'),
-    createdAt: z.string().describe('Creation time (ISO 8601).'),
+    createdAt: z
+      .string()
+      .optional()
+      .describe('Creation time (ISO 8601). Absent when the search record carries none.'),
+    indexUpdatedAt: z
+      .string()
+      .optional()
+      .describe(
+        "When the search index last wrote this hit's record (ISO 8601) — not when the author edited the item, and not the time of a score snapshot. An old value does not mean points or numComments are out of date. For current values, call hn_get_thread with this id and depth 0. Absent when the record carries none.",
+      ),
     storyTitle: z.string().optional().describe('Parent story title (present for comment results).'),
     storyId: z
       .number()
@@ -501,10 +528,11 @@ function projectHit(hit: AlgoliaHit, includeBody: boolean): SearchHit {
     title: hit.title != null ? decodeHtmlEntities(hit.title) : undefined,
     url,
     domain,
-    author: hit.author,
+    ...(hit.author && { author: hit.author }),
     points: hit.points ?? undefined,
     numComments: hit.num_comments ?? undefined,
-    createdAt: hit.created_at,
+    ...(hit.created_at && { createdAt: hit.created_at }),
+    ...(hit.updated_at && { indexUpdatedAt: hit.updated_at }),
     storyTitle: hit.story_title != null ? decodeHtmlEntities(hit.story_title) : undefined,
     storyId: hit.story_id ?? undefined,
     ...(hit.parent_id != null && { parentId: hit.parent_id }),
@@ -530,15 +558,16 @@ type SearchOutput = z.infer<typeof searchOutput>;
  * Render highlight metadata as a `> match — …` footer, surfacing each highlights
  * field separately so structured consumers and the LLM both see what matched.
  * The footer follows an unquoted blank line, which a quoted body never
- * produces, so a body line reading `match — …` cannot pass for it. The
- * matched body comes last and continues on quoted lines of its own.
+ * produces, so a body line reading `match — …` cannot pass for it. The footer
+ * line ends at `body:`, and the matched body follows in the same quote, in a
+ * fence of its own that shows its `<em>` markers as text.
  */
 function renderHighlights(hl: NonNullable<SearchHit['highlights']>): string {
   const parts: string[] = [];
   if (hl.title) parts.push(`title: ${escapeHighlight(hl.title)}`);
-  if (hl.matchedWords.length) parts.push(`terms: ${hl.matchedWords.join(', ')}`);
-  if (hl.text) parts.push(`body: ${hl.text}`);
-  return parts.length ? `\n\n${quoteBody(`match — ${parts.join(' | ')}`)}` : '';
+  if (hl.matchedWords.length) parts.push(`terms: ${hl.matchedWords.map(escapeInline).join(', ')}`);
+  if (hl.text) parts.push(`body:\n${quoteBody(hl.text)}`);
+  return parts.length ? `\n\n> match — ${parts.join(' | ')}` : '';
 }
 
 /** A hit's body, quoted on the lines under its meta line and links. */
@@ -546,20 +575,35 @@ function renderBody(h: SearchHit): string {
   return h.text ? `\n${quoteBody(h.text)}` : '';
 }
 
+/** How a hit whose record lacks its title is headed. Comments and poll options never have one. */
+const TITLELESS_LABELS: Record<Exclude<HitType, 'comment' | 'pollopt'>, string> = {
+  story: 'Story',
+  poll: 'Poll',
+  job: 'Job',
+};
+
+/** A hit's author, escaped, or `unknown` for a record that names none. */
+function renderAuthor(h: SearchHit): string {
+  return h.author ? escapeInline(h.author) : 'unknown';
+}
+
 /**
  * A hit's meta line: id, type, and the item a comment replies to, in the order
  * `hn_get_thread` opens its meta line with, then author, score, comment count,
- * and time. Each field renders when present, whatever the hit's type.
+ * creation time, and `indexed:` with the time the search index last wrote the
+ * record. Each field renders when present, whatever the hit's type; the author
+ * always does, as `unknown` when there is none.
  */
 function metaLine(h: SearchHit): string {
   return [
     `id:${h.id}`,
     h.type ? `type:${h.type}` : null,
     h.parentId != null ? `parent:${h.parentId}` : null,
-    h.author,
+    renderAuthor(h),
     h.points != null ? `${h.points} pts` : null,
     h.numComments != null ? `${h.numComments} comments` : null,
     h.createdAt,
+    h.indexUpdatedAt ? `indexed:${h.indexUpdatedAt}` : null,
   ]
     .filter(Boolean)
     .join(' | ');
@@ -567,7 +611,9 @@ function metaLine(h: SearchHit): string {
 
 /** The hit's own link, then its story's, each on a line of its own under the meta line. */
 function renderLinks(h: SearchHit): string {
-  return [h.url, h.storyUrl].map((link) => (link ? `\n${link}` : '')).join('');
+  const own = h.url ? `\n${markdownLink('link', h.url)}` : '';
+  const story = h.storyUrl ? `\n${markdownLink('story link', h.storyUrl)}` : '';
+  return `${own}${story}`;
 }
 
 function formatSearch(result: SearchOutput) {
@@ -587,7 +633,7 @@ function formatSearch(result: SearchOutput) {
     const hlLine = h.highlights ? renderHighlights(h.highlights) : '';
     if (h.type === 'pollopt') {
       // A poll option's search record carries no text and no poll; hn_get_thread has both.
-      return `### Poll option by ${h.author}\n${meta}${links}\nOption text and its poll: hn_get_thread with itemId ${h.id}${hlLine}`;
+      return `### Poll option by ${renderAuthor(h)}\n${meta}${links}\nOption text and its poll: hn_get_thread with itemId ${h.id}${hlLine}`;
     }
     if (h.title) {
       // Story result — Algolia returns storyId === id for stories, so suppress the parent ref unless it actually differs or a parent title is set.
@@ -595,8 +641,11 @@ function formatSearch(result: SearchOutput) {
         (h.storyId != null && h.storyId !== h.id) || h.storyTitle
           ? ` | story:"${escapeQuoted(h.storyTitle ?? '?')}"#${h.storyId ?? '?'}`
           : '';
-      const domain = h.domain ? ` (${h.domain})` : '';
+      const domain = h.domain ? ` (${escapeInline(h.domain)})` : '';
       return `### ${escapeInline(h.title)}${domain}\n${meta}${parentRef}${links}${renderBody(h)}${hlLine}`;
+    }
+    if (h.type && h.type !== 'comment') {
+      return `### ${TITLELESS_LABELS[h.type]} by ${renderAuthor(h)}\n${meta}${links}${renderBody(h)}${hlLine}`;
     }
     // Comment result — parent context in heading.
     return `### Comment on "${escapeQuoted(h.storyTitle ?? 'unknown')}" (story id:${h.storyId ?? '?'})\n${meta}${links}${renderBody(h)}${hlLine}`;
@@ -626,8 +675,7 @@ export const searchHn = tool('hn_search_content', {
       reason: 'missing_query_or_filter',
       code: JsonRpcErrorCode.InvalidParams,
       when: 'Neither a query nor any filter was supplied, so there is nothing to search by.',
-      recovery:
-        'Pass a query, or at least one filter: tags, author, storyId, minPoints, minComments, or a dateRange bound. sort, count, page, and view do not count as filters.',
+      recovery: `Pass a query, or at least one filter: ${FILTER_LIST}. sort, count, page, and view do not count as filters.`,
       severity: 'notice',
     },
     {
@@ -652,6 +700,13 @@ export const searchHn = tool('hn_search_content', {
       when: 'minComments was combined with tags "comment" or "job", record types Algolia stores without a comment count.',
       recovery:
         'Drop minComments to search comments or jobs, or search a type with a comment count (story, poll, ask_hn, show_hn, launch_hn, front_page) to filter by comments.',
+      severity: 'notice',
+    },
+    {
+      reason: 'query_without_terms',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'Algolia found no searchable term in query, as in !!! or a lone &, and answered as if no query had been sent.',
+      recovery: `Put at least one word or number in query. For a filter-only search, omit query and searchIn, with at least one filter set: ${FILTER_LIST}.`,
       severity: 'notice',
     },
     {
@@ -705,7 +760,7 @@ export const searchHn = tool('hn_search_content', {
       )
       .optional()
       .describe(
-        'Search terms. Supports simple keywords — Algolia handles stemming and relevance, and a hit must contain every term. Matching is typo-tolerant and the last term also matches as a prefix (zig matches Zigbee); wrap a term in double quotes to match it exactly ("zig"), or put - before one to exclude it ("zig" -devlog). Trimmed before searching; blank or whitespace-only input is rejected. To find discussions of a page, pass its URL alone: a query with no spaces that starts with http://, https://, or www. is searched without that prefix, so submissions under either scheme, with or without www., all match. Omit for a filter-only search, which needs at least one of tags, author, storyId, minPoints, minComments, or a dateRange bound.',
+        `Search terms. Supports simple keywords — Algolia handles stemming and relevance, and a hit must contain every term. Matching is typo-tolerant and the last term also matches as a prefix (zig matches Zigbee); wrap a term in double quotes to match it exactly ("zig"), or put - before one to exclude it ("zig" -devlog). Trimmed before searching; blank or whitespace-only input is rejected, and a query with no searchable term, such as !!! or a lone &, is rejected rather than run as a filter-only search. To find discussions of a page, pass its URL alone: a query with no spaces that starts with http://, https://, or www. is searched without that prefix, so submissions under either scheme, with or without www., all match. Omit for a filter-only search, which needs at least one of ${FILTER_LIST}.`,
       ),
     searchIn: z
       .array(z.enum(SEARCH_IN_FIELDS))
@@ -723,10 +778,10 @@ export const searchHn = tool('hn_search_content', {
       .describe(
         'Filter results by content type: "story", "comment", "poll", or "job", or the story subsets "ask_hn", "show_hn", "launch_hn", and "front_page". "front_page" is the HN front page right now (about 30 stories); no filter selects stories from past front pages. The nearest proxy is "story" with dateRange and minPoints — without a query, the default relevance sort ranks by points. Omit to search all types, which also returns poll options (type "pollopt"): records with only an id, author, vote count, and date — hn_get_thread reads an option\'s text and poll.',
       ),
-    author: usernameInput('omit author to search all authors.')
+    author: searchAuthorInput('omit author to search all authors.')
       .optional()
       .describe(
-        `Filter results to a specific author — useful for finding a user's posts on a topic. Matches the HN username exactly and is case-sensitive, so a re-cased name finds nothing. Trimmed, and one leading @ is dropped, so "@pg" searches pg; a name that still holds whitespace is rejected as a display name. Omit the field to search all authors rather than passing a blank string.`,
+        `Filter results to a specific author — useful for finding a user's posts on a topic. Takes one username per call. Matches the HN username exactly and is case-sensitive, so a re-cased name finds nothing. Trimmed, and one leading @ is dropped, so "@pg" searches pg; a name that still holds whitespace is rejected as a display name, and one that holds a comma or a closing parenthesis is rejected because the search would read it as filter syntax. Omit the field to search all authors rather than passing a blank string.`,
       ),
     storyId: z
       .number()
@@ -769,15 +824,13 @@ export const searchHn = tool('hn_search_content', {
       .describe(
         'Minimum comment count. Applies to stories and polls, including the ask_hn, show_hn, launch_hn, and front_page subsets. Any minComments, 0 included, excludes comments, jobs, and poll options, which carry no comment count in the search index, so an untagged search returns only stories and polls — combining it with tags "comment" or "job" is rejected.',
       ),
-    count: z
-      .number()
-      .int()
-      .min(1)
-      .max(COUNT_CAP)
-      .default(COUNT_DEFAULT)
-      .describe(
-        `Number of results to return per page (1–${COUNT_CAP}). Algolia serves at most 1,000 hits per search, so count: ${COUNT_CAP} on page 0 returns the entire reachable result set in one call. Pair large counts with view "compact" to keep payloads small.`,
-      ),
+    count: sizeInput({
+      cap: COUNT_CAP,
+      min: 1,
+      default: COUNT_DEFAULT,
+      describe: (clamping) =>
+        `Number of results to return per page (1–${COUNT_CAP}).${clamping ? ` A larger value is served at ${COUNT_CAP}.` : ''} Algolia serves at most 1,000 hits per search, so count: ${COUNT_CAP} on page 0 returns the entire reachable result set in one call. Pair large counts with view "compact" to keep payloads small.`,
+    }),
     page: z
       .number()
       .int()
@@ -788,7 +841,7 @@ export const searchHn = tool('hn_search_content', {
       .enum(['full', 'compact'])
       .default('full')
       .describe(
-        'How much of each hit to return. "full" includes every field. "compact" omits the two body-text fields — `text` and `highlights.text` — which together can repeat a long comment twice per hit; everything else (id, title, url, domain, author, points, comment count, timestamp, parent story, parentId, storyUrl, title highlight, matchedWords) is unchanged. Use "compact" to scan many results, then pass a hit id to hn_get_thread to read the body you skipped.',
+        'How much of each hit to return. "full" includes every field. "compact" omits the two body-text fields — `text` and `highlights.text` — which together can repeat a long comment twice per hit; everything else (id, type, title, url, domain, author, points, numComments, createdAt, indexUpdatedAt, storyTitle, storyId, parentId, storyUrl, title highlight, matchedWords) is unchanged. Use "compact" to scan many results, then pass a hit id to hn_get_thread to read the body you skipped.',
       ),
   }),
   inputAliases: {
@@ -837,7 +890,7 @@ export const searchHn = tool('hn_search_content', {
       .string()
       .optional()
       .describe(
-        'Agent guidance, one string. It opens with the page state: the next page to request while more pages remain, the 1,000-hit ceiling on the last page of a search that matches more, the last valid page when the requested page is past the end, or the filters to relax when a first page comes back empty. Notes on the inputs follow it. Absent when none applies.',
+        'Agent guidance, one string. It opens with the page state: the next page to request while more pages remain, the 1,000-hit ceiling on the last page of a search that matches more, the last valid page when the requested page is past the end, or the filters to relax when a first page comes back empty. Notes on the inputs follow it, a count served at its per-call cap among them. Absent when none applies.',
       ),
   },
   enrichmentTrailer: {
@@ -891,14 +944,39 @@ export const searchHn = tool('hn_search_content', {
     const searchIn = input.searchIn ? Array.from(new Set(input.searchIn)) : undefined;
     const restrictSearchableAttributes = searchIn?.flatMap((field) => SEARCH_IN_ATTRIBUTES[field]);
     const searched = input.query == null ? undefined : stripUrlPrefix(input.query);
+    const { served: count, sentence: countOverCap } = clampSize(ctx, {
+      tool: 'hn_search_content',
+      param: 'count',
+      requested: input.count,
+      cap: COUNT_CAP,
+    });
     const params = {
       ...input,
+      count,
       ...(searched && { query: searched.query }),
       ...(searchIn && { searchIn }),
       ...(restrictSearchableAttributes && { restrictSearchableAttributes }),
     };
     const hn = getHnService();
     const result = await hn.search(params, ctx);
+
+    /** An empty parsedQuery means these hits answer the filters alone. Algolia omits it past the ceiling, which says nothing about the query. */
+    if (searched && result.parsedQuery === '') {
+      const { droppedPrefix } = searched;
+      const omit = searchIn ? 'omit query and searchIn' : 'omit query';
+      const otherFilters = filters.filter((filter) => filter !== 'searchIn');
+      const wayOut =
+        otherFilters.length > 0
+          ? `${omit} to search by the filters already set: ${otherFilters.join(', ')}.`
+          : `${omit} and set at least one filter instead: ${FILTER_LIST}.`;
+      throw ctx.fail(
+        'query_without_terms',
+        droppedPrefix == null
+          ? 'query holds no searchable term: the search index ignores every character in it, so it would have answered as if no query had been sent.'
+          : `query holds no searchable term once its leading ${droppedPrefix} is dropped, as it is from any URL: the search index ignores every character left, so it would have answered as if no query had been sent.`,
+        { recovery: { hint: `Put at least one word or number in query, or ${wayOut}` } },
+      );
+    }
 
     const hits = result.hits.map((hit) => projectHit(hit, input.view === 'full'));
 
@@ -943,6 +1021,7 @@ export const searchHn = tool('hn_search_content', {
     if (shown > 0 && page + 1 < totalPages) ctx.enrich.truncated({ shown, cap: params.count });
     const notice = composeSearchNotice({
       ...params,
+      countOverCap,
       droppedPrefix: searched?.droppedPrefix,
       shown,
       page,

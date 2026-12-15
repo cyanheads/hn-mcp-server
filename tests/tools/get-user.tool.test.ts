@@ -4,8 +4,13 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { JsonRpcErrorCode, rateLimited } from '@cyanheads/mcp-ts-core/errors';
+import {
+  createMockContext,
+  getEnrichment,
+  type MockContextLogger,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HnItem, HnUser } from '@/services/hn/types.js';
 
@@ -31,6 +36,7 @@ import {
   stubHangAroundRateLimit,
   stubHnApi,
 } from '../helpers/hn-api-stub.js';
+import { parseStrictLimits } from '../helpers/strict-limits.js';
 
 rejectUnmockedFetch();
 
@@ -245,7 +251,10 @@ describe('hn_get_user handler', () => {
       /how many submissions in the window were omitted as deleted, dead, or missing/,
     );
     expect(getUser.enrichment?.notice?.description).toMatch(
-      /Absent when the page reaches the end of the history with every submission in its window live and loaded/,
+      /how long to wait first when the HN API rate-limited any/,
+    );
+    expect(getUser.enrichment?.notice?.description).toMatch(
+      /Absent when the page reaches the end of the history with every submission in its window live and loaded and submissionCount not above the cap, or when no submissions were resolved\.$/,
     );
     expect(output.properties.submissions.description).toMatch(
       /every item in the window was deleted, dead, missing, or failed to load \(the notice counts the omitted ones by kind; failedIds lists the failures\)/,
@@ -501,7 +510,7 @@ describe('hn_get_user — submissionCount above the per-call cap', () => {
     expect(contentText(result)).toContain(sc.notice as string);
   });
 
-  it('serves the 1,000 ceiling as the first 50 submissions of the window asked for', async () => {
+  it('serves submissionCount: 1000 as the first 50 submissions of the window asked for', async () => {
     const result = await call({ submissionCount: 1000, submissionOffset: 60 });
     const sc = structured(result);
 
@@ -532,8 +541,57 @@ describe('hn_get_user — submissionCount above the per-call cap', () => {
     expect(contentText(result)).toContain(sc.notice as string);
   });
 
-  it('rejects submissionCount above the 1,000 ceiling before any upstream call', async () => {
-    const result = await call({ submissionCount: 1001 });
+  it.each([1001, Number.MAX_SAFE_INTEGER])(
+    'serves submissionCount: %i exactly as 50, adding only the over-cap sentence before the next offset',
+    async (submissionCount) => {
+      const atCap = await call({ submissionCount: 50 });
+      const overCap = await call({ submissionCount });
+      const { notice: atNotice, ...atRest } = structured(atCap);
+      const { notice: overNotice, ...overRest } = structured(overCap);
+
+      expect(mockFetchItems).toHaveBeenLastCalledWith(
+        history.slice(0, 50),
+        expect.anything(),
+        expect.any(Number),
+      );
+      expect(overRest).toEqual(atRest);
+      expect(overNotice).toBe(
+        `Showing 50 live items from positions 1–50 of 120 submissions. submissionCount ${submissionCount} is above the per-call cap of 50, so this call served submissionCount: 50. Set submissionOffset to 50 for the next page.`,
+      );
+      expect(contentText(overCap)).toBe(
+        contentText(atCap).replace(atNotice as string, overNotice as string),
+      );
+    },
+  );
+
+  it('logs a clamped submissionCount, and nothing for one at the cap or one the call ignores', async () => {
+    const clamps = async (input: Record<string, unknown>) => {
+      const ctx = createMockContext({ errors: getUser.errors });
+      await getUser.handler(getUser.input.parse({ username: 'testuser', ...input }), ctx);
+      return (ctx.log as MockContextLogger).calls.filter((c) => c.msg.includes('per-call cap'));
+    };
+
+    expect(await clamps({ includeSubmissions: true, submissionCount: 50 })).toEqual([]);
+    expect(await clamps({ includeSubmissions: true, submissionCount: 51 })).toEqual([
+      {
+        level: 'info',
+        msg: 'Served a size input at its per-call cap',
+        data: { tool: 'hn_get_user', param: 'submissionCount', requested: 51, cap: 50 },
+      },
+    ]);
+    expect(await clamps({ submissionCount: 51 })).toEqual([]);
+
+    mockFetchUser.mockResolvedValue({ ...baseUser, submitted: [] });
+    expect(await clamps({ includeSubmissions: true, submissionCount: 51 })).toEqual([]);
+  });
+
+  it.each([
+    [0, 'Too small: expected number to be >=1'],
+    [-1, 'Too small: expected number to be >=1'],
+    [1.5, 'Invalid input: expected int, received number'],
+    [1e20, 'Too big: expected int to be <=9007199254740991'],
+  ])('rejects submissionCount: %s before any upstream call', async (submissionCount, message) => {
+    const result = await call({ submissionCount });
 
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({
@@ -541,38 +599,137 @@ describe('hn_get_user — submissionCount above the per-call cap', () => {
         code: JsonRpcErrorCode.InvalidParams,
         data: {
           reason: 'invalid_arguments',
-          issues: [{ path: ['submissionCount'], code: 'too_big', maximum: 1000 }],
+          issues: { 0: { path: ['submissionCount'], message } },
         },
       },
     });
+    expect(contentText(result)).toContain(`submissionCount: ${message}`);
     expect(mockFetchUser).not.toHaveBeenCalled();
   });
 
-  it('adds nothing when the capped window already reaches the end of the history', async () => {
-    const sc = structured(await call({ submissionCount: 80, submissionOffset: 100 }));
+  it.each([
+    ['includeSubmissions is false', { includeSubmissions: false }, history],
+    ['the user has never submitted', {}, []],
+  ])('says nothing about an over-cap value when %s', async (_label, input, submitted) => {
+    mockFetchUser.mockResolvedValue({ ...baseUser, submitted });
+
+    const result = await call({ submissionCount: 1000, ...input });
+    const sc = structured(result);
+
+    expect(mockFetchItems).not.toHaveBeenCalled();
+    expect(sc).toMatchObject({ user: { totalSubmissions: submitted.length } });
+    expect(sc.submissions).toBeUndefined();
+    expect(sc).not.toHaveProperty('notice');
+    expect(contentText(result)).not.toContain('per-call cap');
+  });
+
+  it('names the cap on a capped window that reaches the end of the history, still terminal', async () => {
+    const result = await call({ submissionCount: 80, submissionOffset: 100 });
+    const sc = structured(result);
 
     expect((sc.submissions as { id: number }[]).map((s) => s.id)).toEqual(history.slice(100));
+    expect(sc).not.toHaveProperty('truncated');
+    expect(sc).not.toHaveProperty('cap');
+    expect(sc.notice).toBe(
+      'submissionCount 80 is above the per-call cap of 50, so this call served submissionCount: 50.',
+    );
+    expect(contentText(result)).toContain(sc.notice as string);
+  });
+
+  it('adds nothing to a last window read at the cap itself', async () => {
+    const sc = structured(await call({ submissionCount: 50, submissionOffset: 100 }));
+
     expect(sc).not.toHaveProperty('truncated');
     expect(sc).not.toHaveProperty('notice');
   });
 
-  it('keeps the past-the-end notice alone when an over-cap window starts past the end', async () => {
-    const sc = structured(await call({ submissionCount: 500, submissionOffset: 300 }));
+  it('follows the past-the-end notice with the over-cap sentence', async () => {
+    const result = await call({ submissionCount: 500, submissionOffset: 300 });
+    const sc = structured(result);
 
     expect(sc.submissions).toEqual([]);
     expect(sc.notice).toBe(
-      'submissionOffset 300 is past the end of 120 submissions. Valid offsets are 0 to 119.',
+      'submissionOffset 300 is past the end of 120 submissions. Valid offsets are 0 to 119. submissionCount 500 is above the per-call cap of 50, so this call served submissionCount: 50.',
+    );
+    expect(contentText(result)).toContain(sc.notice as string);
+  });
+
+  it('carries every sentence on a last window: omitted count, over-cap, then the failure and its wait', async () => {
+    mockFetchItems.mockImplementation(async (ids) => [
+      {
+        kind: 'failed',
+        id: ids[0]!,
+        error: rateLimited('throttled', { reason: 'upstream_rate_limited', retryAfter: '7' }),
+      },
+      { kind: 'absent', id: ids[1]! },
+      ...slotsOf(
+        ids.slice(2).map((id) => ({ id, type: 'story', by: 'testuser', title: `Post ${id}` })),
+      ),
+    ]);
+
+    const result = await call({ submissionCount: 80, submissionOffset: 100 });
+    const sc = structured(result);
+
+    expect(sc.failedIds).toEqual([1101]);
+    expect(sc.notice).toBe(
+      '1 of the 20 submissions in this window is omitted: 1 missing. submissionCount 80 is above the per-call cap of 50, so this call served submissionCount: 50. Could not fetch 1 of 20 submissions in this window (id 1101). The HN API is rate-limiting this server: wait 7 seconds before retrying. Retry with submissionOffset: 100, or pass an id as itemId to hn_get_thread to fetch that item alone.',
+    );
+    expect(contentText(result)).toContain(sc.notice as string);
+  });
+
+  it('advertises and enforces 50 under HN_CLAMP_LIMITS=false, serving 50 with no sentence', async () => {
+    await parseStrictLimits();
+    const { getUser: strict } = await import('@/mcp-server/tools/definitions/get-user.tool.js');
+    const service = await import('@/services/hn/hn-service.js');
+    vi.mocked(service.getHnService).mockReturnValue({
+      fetchUser: mockFetchUser,
+      fetchItems: mockFetchItems,
+    } as any);
+    const callStrict = (submissionCount: number) =>
+      runToolContract(strict, { username: 'testuser', includeSubmissions: true, submissionCount });
+
+    const schema = z.toJSONSchema(strict.input) as { properties: Record<string, unknown> };
+    expect(schema.properties.submissionCount).toEqual({
+      type: 'integer',
+      minimum: 1,
+      maximum: 50,
+      default: 10,
+      description:
+        'Page size — how many submissions to resolve per call, at most 50 per call. Only used when includeSubmissions is true.',
+    });
+
+    const rejected = await callStrict(51);
+    expect(rejected.isError).toBe(true);
+    expect(rejected.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.InvalidParams,
+        data: {
+          reason: 'invalid_arguments',
+          issues: [{ path: ['submissionCount'], code: 'too_big', maximum: 50 }],
+        },
+      },
+    });
+    expect(contentText(rejected)).toContain('submissionCount: Too big: expected number to be <=50');
+    expect(mockFetchUser).not.toHaveBeenCalled();
+
+    const served = structured(await callStrict(50));
+    expect(served.submissions).toHaveLength(50);
+    expect(served.notice).toBe(
+      'Showing 50 live items from positions 1–50 of 120 submissions. Set submissionOffset to 50 for the next page.',
     );
   });
 
-  it('advertises the 1,000 ceiling and pages by the served size, not the requested one', () => {
+  it('advertises no maximum and pages by the served size, not the requested one', () => {
     const schema = z.toJSONSchema(getUser.input) as {
       properties: Record<string, { maximum?: number; description?: string }>;
     };
-    expect(schema.properties.submissionCount?.maximum).toBe(1000);
-    expect(schema.properties.submissionCount?.description).toBe(
-      'Page size — how many submissions to resolve per call, at most 50 per call. A larger value is served at 50, and the notice names the submissionOffset for the next page. Only used when includeSubmissions is true.',
-    );
+    expect(schema.properties.submissionCount).toEqual({
+      type: 'integer',
+      minimum: 1,
+      default: 10,
+      description:
+        'Page size — how many submissions to resolve per call, at most 50 per call. A larger value is served at 50, and the notice names the submissionOffset for the next page. Only used when includeSubmissions is true.',
+    });
     expect(schema.properties.submissionOffset?.description).toBe(
       'How many submissions to skip before resolving, counting back from the most recent. Use with submissionCount to page through a long history: request offset 0, then advance by the page size served, and so on. The enrichment block echoes submissionOffset and, when more remain, the offset to send next. Only used when includeSubmissions is true.',
     );
@@ -601,10 +758,6 @@ describe('hn_get_user — submissionCount above the per-call cap', () => {
 
 describe('hn_get_user format', () => {
   it('renders id, karma, and join date', () => {
-    const joined = new Date(1600000000 * 1000).toLocaleDateString('en-US', {
-      month: 'short',
-      year: 'numeric',
-    });
     const blocks = getUser.format!({
       user: { id: 'pg', karma: 1000, created: 1600000000, totalSubmissions: 0 },
     });
@@ -612,8 +765,29 @@ describe('hn_get_user format', () => {
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('## pg');
     expect(text).toContain('**Karma:** 1000');
-    expect(text).toContain(`**Joined:** ${joined}`);
+    expect(text).toContain('**Joined:** Sep 2020 (t:1600000000)');
     expect(text).toContain('**Total submissions:** 0');
+  });
+
+  it.each([
+    ['America/Los_Angeles', '2023-11-01T02:00:00Z', 9, 'Nov 2023 (t:1698804000)'],
+    ['Pacific/Auckland', '2023-12-31T20:00:00Z', 0, 'Dec 2023 (t:1704052800)'],
+    ['UTC', '2023-11-01T02:00:00Z', 10, 'Nov 2023 (t:1698804000)'],
+  ])('renders the join month in UTC on a host in %s', (zone, joined, hostMonth, expected) => {
+    vi.stubEnv('TZ', zone);
+    try {
+      const at = new Date(joined);
+      /** The host's own month, so a runtime that ignored the zone change fails here. */
+      expect(at.getMonth()).toBe(hostMonth);
+
+      const blocks = getUser.format!({
+        user: { id: 'pg', karma: 1, created: at.getTime() / 1000, totalSubmissions: 0 },
+      });
+
+      expect((blocks[0] as { text: string }).text).toContain(`**Joined:** ${expected} |`);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('includes about text when present', () => {
@@ -717,14 +891,13 @@ describe('hn_get_user input validation', () => {
     ).toBe(15000);
   });
 
-  it('constrains submissionCount to 1-1,000', () => {
+  it('accepts a submissionCount of 1 or more, above the per-call cap included', () => {
     expect(() => getUser.input.parse({ username: 'test', submissionCount: 0 })).toThrow();
-    expect(() => getUser.input.parse({ username: 'test', submissionCount: 1001 })).toThrow();
     expect(getUser.input.parse({ username: 'test', submissionCount: 1 }).submissionCount).toBe(1);
     expect(getUser.input.parse({ username: 'test', submissionCount: 50 }).submissionCount).toBe(50);
     expect(getUser.input.parse({ username: 'test', submissionCount: 51 }).submissionCount).toBe(51);
-    expect(getUser.input.parse({ username: 'test', submissionCount: 1000 }).submissionCount).toBe(
-      1000,
+    expect(getUser.input.parse({ username: 'test', submissionCount: 1001 }).submissionCount).toBe(
+      1001,
     );
   });
 });
@@ -803,7 +976,7 @@ describe('hn_get_user — security and edge cases', () => {
       ],
     });
     const text = (blocks[0] as { text: string }).text;
-    expect(text).toContain('https://example.com/article');
+    expect(text).toContain('\n  [link](<https://example.com/article>)');
   });
 
   it('format() renders body text for Ask HN submissions', () => {
@@ -1106,6 +1279,21 @@ describe('hn_get_user — partial submission failures', () => {
     expect(text).toContain('**Failed to load:** 302');
   });
 
+  it('names the wait before the retry when part of the window was throttled, on both surfaces', async () => {
+    user([1, 51], { 51: httpStatus(429, { 'Retry-After': '120' }) });
+
+    const result = await call({});
+    const sc = structured(result);
+
+    expect((sc.submissions as Array<{ id: number }>).map((s) => s.id)).toEqual([1]);
+    expect(sc.failedIds).toEqual([51]);
+    expect(sc).not.toHaveProperty('truncated');
+    const notice =
+      'Could not fetch 1 of 2 submissions in this window (id 51). The HN API is rate-limiting this server: wait 120 seconds before retrying. Retry with submissionOffset: 0, or pass an id as itemId to hn_get_thread to fetch that item alone.';
+    expect(sc.notice).toBe(notice);
+    expect(contentText(result)).toContain(notice);
+  });
+
   it('keeps the next-offset guidance and pagination by window when a failure lands mid-history', async () => {
     user(range(401, 25), { 405: httpStatus(500) });
 
@@ -1357,6 +1545,31 @@ describe('hn_get_user — the per-call time budget', () => {
     );
   });
 
+  it('names the budget, then the rate limit, then the next window when each cost the page an item', async () => {
+    /** The profile answers at 9 s; 51 is throttled at once and 52 hangs until the budget cuts it. */
+    stubHnApi({
+      '/user/pg.json': stall(9_000, {
+        id: 'pg',
+        karma: 1,
+        created: 1600000000,
+        submitted: [1, 51, 52, 53],
+      }),
+      '/item/1.json': { id: 1, type: 'story', title: 'Post 1', by: 'pg' },
+      '/item/51.json': httpStatus(429, { 'Retry-After': '120' }),
+      '/item/52.json': HUNG,
+    });
+
+    const { result, settledAfter } = await timedCall({ submissionCount: 3 });
+    const sc = structured(result);
+
+    expect(settledAfter).toBe(50_000);
+    expect(submissionIds(sc)).toEqual([1]);
+    expect(sc.failedIds).toEqual([51, 52]);
+    expect(sc.notice).toBe(
+      "Showing 1 live item from positions 1–3 of 4 submissions. Could not fetch 2 of 3 submissions in this window (ids 51, 52). This call's 50-second time budget ran out before 1 of them loaded. The HN API is rate-limiting this server: wait 120 seconds before retrying. Retry with submissionOffset: 0, or pass an id as itemId to hn_get_thread to fetch that item alone. Set submissionOffset to 3 for the next page.",
+    );
+  });
+
   /** The structuredContent error of a failed call. */
   const wireError = (result: ToolResult) => {
     expect(result.isError).toBe(true);
@@ -1370,7 +1583,7 @@ describe('hn_get_user — the per-call time budget', () => {
   it('fails upstream_no_response at the budget when every submission hangs, starting nothing past it', async () => {
     const { requested } = history(30, ids(30));
     const recovery =
-      'Retry the same call after a short delay; when the time budget cut any of the submissions, pass a smaller submissionCount so fewer share it.';
+      'Retry the same call after a short delay; when the time budget cut any of the submissions, pass a smaller submissionCount (a call fetches at most 50) so fewer share it.';
 
     const { result, settledAfter } = await timedCall({ submissionCount: 30 });
     const error = wireError(result);
@@ -1676,7 +1889,7 @@ describe('hn_get_user — whole submission text at every submissionCount', () =>
     ]);
     expect(sc).not.toHaveProperty('notice');
     expect(sc).not.toHaveProperty('truncated');
-    expect(text).toContain(`\n  > ${huge}\n\n**submissionOffset:** 0`);
+    expect(text).toContain(`\n  > \`\`\`\n  > ${huge}\n  > \`\`\`\n\n**submissionOffset:** 0`);
   });
 
   it('keeps multi-byte bodies whole, identically on both surfaces', async () => {
@@ -1687,7 +1900,7 @@ describe('hn_get_user — whole submission text at every submissionCount', () =>
     const { sc, text } = surfaces(await callUser());
 
     expect(sc.submissions[0]?.text).toBe(emoji);
-    expect(text).toContain(`\n  > ${emoji}\n`);
+    expect(text).toContain(`\n  > \`\`\`\n  > ${emoji}\n  > \`\`\`\n`);
   });
 
   it('closes the notice with the failed-IDs sentence, a long body whole beside the failure', async () => {
@@ -1714,7 +1927,7 @@ describe('hn_get_user — whole submission text at every submissionCount', () =>
     expect(sc.notice).toBe(
       'Could not fetch 1 of 3 submissions in this window (id 2). Retry with submissionOffset: 0, or pass an id as itemId to hn_get_thread to fetch that item alone.',
     );
-    expect(text).toContain(`\n  > ${long}\n\n- **[comment]** — id:3`);
+    expect(text).toContain(`\n  > \`\`\`\n  > ${long}\n  > \`\`\`\n\n- **[comment]** — id:3`);
     expect(text).toContain('**Failed to load:** 2');
   });
 

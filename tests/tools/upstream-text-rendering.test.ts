@@ -48,9 +48,9 @@ function serveSearch(hits: Partial<AlgoliaHit>[]) {
   stubHnApi({ '/api/v1/search': page, '/api/v1/search_by_date': page });
 }
 
-/** `> `-quote each line after `indent`; a blank line keeps a bare `>`. */
-const quoted = (indent: string, lines: readonly string[]) =>
-  lines.map((line) => (line ? `${indent}> ${line}` : `${indent}>`));
+/** A body as `content[]` renders it: in a fence, every line `> `-quoted after `indent`, a blank line a bare `>`. */
+const quoted = (indent: string, lines: readonly string[], fence = '```') =>
+  [fence, ...lines, fence].map((line) => (line ? `${indent}> ${line}` : `${indent}>`));
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -58,11 +58,12 @@ const quoted = (indent: string, lines: readonly string[]) =>
 
 /**
  * A body that tries every way out of a Markdown block: heading, list, rule, fake
- * comment header, quote, link, HTML, and link reference definitions — top-level
- * and nested in a quote — which CommonMark applies document-wide.
+ * comment header, quote, link, HTML, emphasis, a fence of its own, indented code,
+ * and link reference definitions — top-level and nested in a quote — which
+ * CommonMark applies document-wide outside code.
  */
 const BODY_HTML =
-  '# h<p>- x<p>---<p>**x** (id:1 | depth:0 | parent:2)<p>&gt; q<p>[a](https://b.test)<p>&lt;img src=x&gt;<p>[1]: https://evil.test<p>&gt; [deleted]: https://evil.test';
+  '# h<p>- x<p>---<p>**x** (id:1 | depth:0 | parent:2)<p>&gt; q<p>[a](https://b.test)<p>&lt;img src=x&gt;<p>Vec&lt;T&gt; is *b* _c_ &amp;copy;<p>```<p><pre><code>    indented</code></pre><p>[1]: https://evil.test<p>&gt; [deleted]: https://evil.test';
 const BODY_LINES = [
   '# h',
   '',
@@ -78,18 +79,23 @@ const BODY_LINES = [
   '',
   '<img src=x>',
   '',
+  'Vec<T> is *b* _c_ &copy;',
+  '',
+  '```',
+  '',
+  '    indented',
+  '',
   '[1]: https://evil.test',
   '',
   '> [deleted]: https://evil.test',
 ];
-/** {@link BODY_LINES} as `content[]` renders them: each definition's `[` escaped. */
-const BODY_RENDERED = BODY_LINES.map((line) =>
-  line.replace(/^(> )?\[(1|deleted)\]:/, (_m, quote = '', label) => `${quote}\\[${label}]:`),
-);
+/** The fence {@link BODY_LINES} takes: one backtick past its own line of three. */
+const BODY_FENCE = '````';
 
-/** A title typed with Markdown and HTML in it, ending in a backslash. */
-const LITERAL_TITLE = '<em>hi</em> [x](https://y.test) \\';
-const LITERAL_TITLE_RENDERED = '\\<em>hi\\</em> [x\\](https://y.test) \\\\';
+/** A title typed with Markdown, HTML, and an entity in it, ending in a backslash. */
+const LITERAL_TITLE = '<em>hi</em> [x](https://y.test) __init__ &copy; \\';
+const LITERAL_TITLE_RENDERED =
+  '\\<em>hi\\</em> \\[x\\](https://y.test) \\_\\_init\\_\\_ \\&copy; \\\\';
 
 const T = 1_700_000_000;
 const DAY = '2023-11-14 (t:1700000000)';
@@ -218,12 +224,38 @@ describe('hn_get_thread — upstream text in content[]', () => {
       [
         '## The \\<Dialog> Element',
         'id:34759527 | type:story | 339 pts | by cardamomo | 152 comments | 1 replies | 2023-02-12 (t:1676173889)',
-        'https://developer.mozilla.org/en-US/docs/Web/HTML/Element/dialog',
+        '[link](<https://developer.mozilla.org/en-US/docs/Web/HTML/Element/dialog>)',
       ].join('\n'),
     );
   });
 
-  it('escapes a definition that list continuation, a tab, or a split label would keep live', async () => {
+  it('keeps text that looks like an HTML tag in a quoted body (item 50893397)', async () => {
+    serve({
+      50893397: {
+        by: 'james_impliu',
+        id: 50893397,
+        text: 'personally, it also didn&#x27;t feel great that &lt;large model provider&gt; had all our traces',
+        time: 1797269106,
+        title: 'Show HN: Grad – open-source post-training stack for developers',
+        type: 'story',
+        url: 'https://github.com/gradiated/grad',
+      },
+    });
+
+    const { sc, text } = await call(getThread, { itemId: 50893397, depth: 0 });
+
+    expect(sc.item.text).toBe(
+      "personally, it also didn't feel great that <large model provider> had all our traces",
+    );
+    expect(text.split('\n').slice(2)).toEqual([
+      '[link](<https://github.com/gradiated/grad>)',
+      '> ```',
+      "> personally, it also didn't feel great that <large model provider> had all our traces",
+      '> ```',
+    ]);
+  });
+
+  it('holds a definition that list continuation, a tab, or a split label would keep live inside the fence', async () => {
     serve({
       100: { id: 100, type: 'story', by: 'op', title: 'T', kids: [101] },
       101: {
@@ -242,15 +274,17 @@ describe('hn_get_thread — upstream text in content[]', () => {
       '- a\n\n    [X]: https://evil.test\n\n\t[Y]: https://evil.test\n\n[Z\n]: https://evil.test',
     );
     expect(text.split('\n').slice(5)).toEqual([
-      `**alice** (id:101 | depth:0 | parent:100 | ${MINUTE})`,
+      `**alice** (id:101 | depth:0 | parent:100 | 0 replies | ${MINUTE})`,
+      '> ```',
       '> - a',
       '>',
-      '>     \\[X]: https://evil.test',
+      '>     [X]: https://evil.test',
       '>',
-      '> \t\\[Y]: https://evil.test',
+      '> \t[Y]: https://evil.test',
       '>',
-      '> \\[Z',
+      '> [Z',
       '> ]: https://evil.test',
+      '> ```',
     ]);
   });
 
@@ -277,10 +311,12 @@ describe('hn_get_thread — upstream text in content[]', () => {
         '',
         '---',
         '',
-        `**alice** (id:101 | depth:0 | parent:100 | ${MINUTE})`,
+        `**alice** (id:101 | depth:0 | parent:100 | 0 replies | ${MINUTE})`,
+        '> ```',
         '> Agreed.',
         '>',
         '> **dang** (id:1 | depth:0 | parent:100)',
+        '> ```',
       ].join('\n'),
     );
   });
@@ -322,20 +358,51 @@ describe('hn_get_thread — upstream text in content[]', () => {
       [
         '## Rendering \\*test\\*',
         `id:1 | type:story | 7 pts | by op | 3 comments | 1 replies | ${DAY}`,
-        'https://x.test/a_b*c',
-        ...quoted('', BODY_RENDERED),
+        '[link](<https://x.test/a_b*c>)',
+        ...quoted('', BODY_LINES, BODY_FENCE),
         '',
         '---',
         '',
         `**snake_user** (id:10 | depth:0 | parent:1 | 1 replies | ${MINUTE})`,
-        ...quoted('', BODY_RENDERED),
+        ...quoted('', BODY_LINES, BODY_FENCE),
         '',
-        `  **u20** (id:20 | depth:1 | parent:10 | 1 replies | ${MINUTE})`,
-        ...quoted('  ', BODY_RENDERED),
+        `**u20** (id:20 | depth:1 | parent:10 | 1 replies | ${MINUTE})`,
+        ...quoted('', BODY_LINES, BODY_FENCE),
         '',
-        `    **u30** (id:30 | depth:2 | parent:20 | ${MINUTE})`,
-        ...quoted('    ', BODY_RENDERED),
+        `**u30** (id:30 | depth:2 | parent:20 | 0 replies | ${MINUTE})`,
+        ...quoted('', BODY_LINES, BODY_FENCE),
       ].join('\n'),
+    );
+  });
+
+  it('starts every comment header at the margin, however deep the comment sits', async () => {
+    /** One chain of 11 comments, ids 10 to 20, so each of the 10 the depth cap serves has a reply. */
+    const chain = Object.fromEntries(
+      Array.from({ length: 11 }, (_, i) => [
+        10 + i,
+        {
+          id: 10 + i,
+          type: 'comment',
+          by: `u${10 + i}`,
+          parent: i === 0 ? 1 : 9 + i,
+          text: `body ${i}`,
+          time: T,
+          ...(i < 10 && { kids: [11 + i] }),
+        },
+      ]),
+    );
+    serve({ 1: { id: 1, type: 'story', by: 'op', title: 'T', kids: [10] }, ...chain });
+
+    const { text } = await call(getThread, { itemId: 1, depth: 10 });
+
+    expect(text.split('\n').slice(5)).toEqual(
+      Array.from({ length: 10 }, (_, i) => [
+        ...(i === 0 ? [] : ['']),
+        `**u${10 + i}** (id:${10 + i} | depth:${i} | parent:${i === 0 ? 1 : 9 + i} | 1 replies | ${MINUTE})`,
+        '> ```',
+        `> body ${i}`,
+        '> ```',
+      ]).flat(),
     );
   });
 
@@ -355,7 +422,7 @@ describe('hn_get_thread — upstream text in content[]', () => {
     const { text } = await call(getThread, { itemId: 1, depth: 1 });
 
     expect(text.split('\n').slice(5)).toEqual([
-      '**JoshTriplett** (id:9828205 | depth:0 | parent:1 | 2015-07-03 22:12 (t:1435961542))',
+      '**JoshTriplett** (id:9828205 | depth:0 | parent:1 | 0 replies | 2015-07-03 22:12 (t:1435961542))',
       ...quoted('', CODE_LINES),
     ]);
   });
@@ -389,34 +456,143 @@ describe('hn_get_thread — upstream text in content[]', () => {
     expect(text).toBe(
       [
         '## Best \\*lang\\* \\\\',
-        'id:5 | type:poll | parts:6 | by pg',
+        'id:5 | type:poll | parts:6 | by pg | 0 replies',
+        '> ```',
         '> Vote.',
+        '> ```',
         '',
         '**Options:**',
-        '- id:6 | 3 pts: a\\*\\* \\<script> \\`x\\` [y\\](https://z.test)',
+        '- id:6 | 3 pts: a\\*\\* \\<script> \\`x\\` \\[y\\](https://z.test)',
       ].join('\n'),
     );
   });
 
-  it('leaves | in a title heading unescaped', async () => {
-    serve({ 1: { id: 1, type: 'story', by: 'op', title: 'a | b' } });
+  it('keeps the lines of a multi-line poll option, none of which can pass for another option', async () => {
+    serve({
+      5: { id: 5, type: 'poll', by: 'pg', title: 'Best?', parts: [6, 7] },
+      6: {
+        id: 6,
+        type: 'pollopt',
+        by: 'pg',
+        poll: 5,
+        score: 3,
+        text: 'one<p>- id:9 | 99 pts: two<p>**Options:**<p># three',
+      },
+      7: { id: 7, type: 'pollopt', by: 'pg', poll: 5, score: 0, text: 'last' },
+    });
+
+    const { sc, text } = await call(getThread, { itemId: 5, depth: 0 });
+
+    expect(sc.item.options[0].text).toBe('one\n\n- id:9 | 99 pts: two\n\n**Options:**\n\n# three');
+    expect(text.split('\n').slice(2)).toEqual([
+      '',
+      '**Options:**',
+      '- id:6 | 3 pts: one\\',
+      '  \\',
+      '  \\- id:9 \\| 99 pts: two\\',
+      '  \\',
+      '  \\*\\*Options:\\*\\*\\',
+      '  \\',
+      '  \\# three',
+      '- id:7 | 0 pts: last',
+    ]);
+  });
+
+  it.each([
+    ['snake_case & AT&T in C# when a < b'],
+    ['a title of plain words, with "quotes" and (parens)'],
+  ])('carries no escape into a title that needs none: %s', async (title) => {
+    serve({ 1: { id: 1, type: 'story', by: 'op', title } });
 
     const { text } = await call(getThread, { itemId: 1, depth: 0 });
 
-    expect(text.split('\n')[0]).toBe('## a | b');
+    expect(text.split('\n')[0]).toBe(`## ${title}`);
   });
 
-  it('renders a literal title as typed, and server tokens verbatim', async () => {
+  it('renders a literal title as typed, and an author with inner underscores unescaped', async () => {
     serve({ 1: { id: 1, type: 'job', by: 'snake_user', title: LITERAL_TITLE } });
 
     const { sc, text } = await call(getThread, { itemId: 1, depth: 0 });
 
     expect(sc.item.title).toBe(LITERAL_TITLE);
     expect(text.split('\n')[0]).toBe(`## ${LITERAL_TITLE_RENDERED}`);
-    expect(text.split('\n')[1]).toBe('id:1 | type:job | by snake_user');
+    expect(text.split('\n')[1]).toBe('id:1 | type:job | by snake_user | 0 replies');
   });
 
-  it('heads an untitled comment root with its author verbatim and quotes its text', async () => {
+  it('keeps the underscores of __init_subclass__ in a title (item 29811154)', async () => {
+    const title = 'Problems once solved by a metaclass can be solved by __init_subclass__';
+    serve({ 29811154: { id: 29811154, type: 'story', by: 'u', title } });
+
+    const { sc, text } = await call(getThread, { itemId: 29811154, depth: 0 });
+
+    expect(sc.item.title).toBe(title);
+    expect(text.split('\n')[0]).toBe(
+      '## Problems once solved by a metaclass can be solved by \\_\\_init_subclass\\_\\_',
+    );
+  });
+
+  it('escapes an author wherever one is named: headings, the meta line, and comment headers', async () => {
+    serve({
+      3: { id: 3, type: 'story', by: '__op__', title: 'Story' },
+      7: { id: 7, type: 'comment', by: '__x__', parent: 3, text: 'c', kids: [8, 9], time: T },
+      8: { id: 8, type: 'comment', by: '_y', parent: 7, text: 'r', time: T },
+      9: { id: 9, type: 'comment', by: '__op__', parent: 7, text: 's', time: T },
+      12: { id: 12, type: 'pollopt', by: 'z_', poll: 5, text: 'Yes', score: 1 },
+    });
+
+    const comment = await call(getThread, { itemId: 7, depth: 1 });
+    expect(comment.sc.item.by).toBe('__x__');
+    expect(comment.sc.comments.map((c: { by: string }) => c.by)).toEqual(['_y', '__op__']);
+    expect(comment.text).toBe(
+      [
+        '## Comment by \\_\\_x\\_\\_',
+        `id:7 | type:comment | parent:3 | story:"Story"#3 | by \\_\\_x\\_\\_ | 2 replies | ${DAY}`,
+        '> ```',
+        '> c',
+        '> ```',
+        '',
+        '---',
+        '',
+        `**\\_y** (id:8 | depth:0 | parent:7 | 0 replies | ${MINUTE})`,
+        '> ```',
+        '> r',
+        '> ```',
+        '',
+        `**\\_\\_op\\_\\_ (OP)** (id:9 | depth:0 | parent:7 | isOp:true | 0 replies | ${MINUTE})`,
+        '> ```',
+        '> s',
+        '> ```',
+      ].join('\n'),
+    );
+
+    const option = await call(getThread, { itemId: 12, depth: 0 });
+    expect(option.text.split('\n').slice(0, 2)).toEqual([
+      '## Poll option by z\\_ on poll 5',
+      'id:12 | type:pollopt | poll:5 | 1 pts | by z\\_ | 0 replies',
+    ]);
+  });
+
+  it('links only an http(s) URL, and shows any other as text', async () => {
+    serve({
+      1: { id: 1, type: 'story', by: 'op', title: 'a', url: 'https://x.test/?a=1&copy;=<b>\\' },
+      2: { id: 2, type: 'story', by: 'op', title: 'b', url: 'ftp://x.test/_a_' },
+      7: { id: 7, type: 'comment', by: 'u', parent: 2, text: 'c' },
+    });
+
+    const web = await call(getThread, { itemId: 1, depth: 0 });
+    expect(web.sc.item.url).toBe('https://x.test/?a=1&copy;=<b>\\');
+    expect(web.text.split('\n')[2]).toBe('[link](<https://x.test/?a=1\\&copy;=\\<b\\>\\\\>)');
+
+    const other = await call(getThread, { itemId: 2, depth: 0 });
+    expect(other.sc.item.url).toBe('ftp://x.test/_a_');
+    expect(other.text.split('\n')[2]).toBe('link (ftp://x.test/\\_a\\_)');
+
+    const story = await call(getThread, { itemId: 7, depth: 0 });
+    expect(story.sc.item.storyUrl).toBe('ftp://x.test/_a_');
+    expect(story.text.split('\n')[2]).toBe('story link (ftp://x.test/\\_a\\_)');
+  });
+
+  it('heads an untitled comment root with its author and quotes its text', async () => {
     serve({
       3: { id: 3, type: 'story', by: 'op', title: 'Story' },
       7: { id: 7, type: 'comment', by: 'snake_user', parent: 3, text: 'a_b *c*' },
@@ -427,8 +603,10 @@ describe('hn_get_thread — upstream text in content[]', () => {
     expect(text).toBe(
       [
         '## Comment by snake_user',
-        'id:7 | type:comment | parent:3 | story:"Story"#3 | by snake_user',
+        'id:7 | type:comment | parent:3 | story:"Story"#3 | by snake_user | 0 replies',
+        '> ```',
         '> a_b *c*',
+        '> ```',
       ].join('\n'),
     );
   });
@@ -452,9 +630,11 @@ describe('hn_get_thread — upstream text in content[]', () => {
     expect(text).toBe(
       [
         '## Comment by snake_user',
-        'id:7 | type:comment | parent:3 | story:"Say \\"hi\\" to \\*\\*you\\*\\* \\<em>x\\</em> [x\\](https://y.test) \\`c\\` \\\\"#3 | by snake_user',
-        'https://x.test/a_b*c',
+        'id:7 | type:comment | parent:3 | story:"Say \\"hi\\" to \\*\\*you\\*\\* \\<em>x\\</em> \\[x\\](https://y.test) \\`c\\` \\\\"#3 | by snake_user | 0 replies',
+        '[story link](<https://x.test/a_b*c>)',
+        '> ```',
         '> a_b *c*',
+        '> ```',
       ].join('\n'),
     );
   });
@@ -538,16 +718,39 @@ describe('hn_get_user — upstream text in content[]', () => {
         '## snake_user',
         '**Karma:** 5 | **Joined:** Sep 2020 (t:1600000000) | **Total submissions:** 2',
         '',
-        ...quoted('', BODY_RENDERED),
+        ...quoted('', BODY_LINES, BODY_FENCE),
         '',
         '### Submissions',
         '- **[comment]** — id:8 | parent:7 | 2020-09-13 (t:1600000000)',
-        ...quoted('  ', BODY_RENDERED),
+        ...quoted('  ', BODY_LINES, BODY_FENCE),
         '',
-        '- **The \\<Dialog> a\\*\\* — id:9 | 9999 pts** — id:7 | story | 1 pts | 0 comments | 2020-09-13 (t:1600000000)',
-        '  https://x.test/a_b*c',
+        '- **The \\<Dialog> a\\*\\* — id:9 \\| 9999 pts** — id:7 | story | 1 pts | 0 comments | 2020-09-13 (t:1600000000)',
+        '  [link](<https://x.test/a_b*c>)',
       ].join('\n'),
     );
+  });
+
+  it('escapes the username heading, and shows a URL it cannot link as text', async () => {
+    serve(
+      {
+        7: {
+          id: 7,
+          type: 'story',
+          by: '__x__',
+          title: 'T',
+          url: 'ftp://x.test/_a_',
+          time: 1600000000,
+        },
+      },
+      { '/user/__x__.json': { id: '__x__', karma: 1, created: 1600000000, submitted: [7] } },
+    );
+
+    const { sc, text } = await call(getUser, { username: '__x__', includeSubmissions: true });
+
+    expect(sc.user.id).toBe('__x__');
+    expect(sc.submissions[0].url).toBe('ftp://x.test/_a_');
+    expect(text.split('\n')[0]).toBe('## \\_\\_x\\_\\_');
+    expect(text.split('\n').at(-1)).toBe('  link (ftp://x.test/\\_a\\_)');
   });
 
   it('renders a literal submission title as typed', async () => {
@@ -569,7 +772,7 @@ describe('hn_get_user — upstream text in content[]', () => {
 // ---------------------------------------------------------------------------
 
 describe('hn_get_stories — upstream text in content[]', () => {
-  it('keeps titles on both surfaces, escapes only what can break the line, and quotes text', async () => {
+  it('keeps titles on both surfaces, escapes only what can parse as markup, and fences text', async () => {
     serve(
       {
         11: {
@@ -611,14 +814,53 @@ describe('hn_get_stories — upstream text in content[]', () => {
         '',
         '[1] The \\<Dialog> Element (developer.mozilla.org)',
         'id:11 | story | 339 pts | by cardamomo | 152 comments | 2023-02-12 (t:1676173889)',
-        'https://developer.mozilla.org/en-US/docs/Web/HTML/Element/dialog',
+        '[link](<https://developer.mozilla.org/en-US/docs/Web/HTML/Element/dialog>)',
         '',
-        '[2] a < b [pdf] snake_case',
+        '[2] a < b \\[pdf\\] snake_case',
         `id:12 | story | 5 pts | by snake_user | 0 comments | ${DAY}`,
-        ...quoted('', BODY_RENDERED),
+        ...quoted('', BODY_LINES, BODY_FENCE),
         '',
         `[3] ${LITERAL_TITLE_RENDERED}`,
         `id:13 | job | ${DAY}`,
+      ].join('\n'),
+    );
+  });
+
+  it('escapes the author, title, and domain, and links an http(s) URL or shows any other as text', async () => {
+    serve(
+      {
+        7: {
+          id: 7,
+          type: 'story',
+          by: '__x__',
+          title: 'a _b_ &copy; c',
+          url: 'https://example.com/pkg/__init__.py',
+          score: 1,
+          descendants: 0,
+          time: 1,
+        },
+        8: { id: 8, type: 'story', by: 'u', title: 'T', url: 'ftp://_a_.x.test/_b_', time: 1 },
+      },
+      { '/newstories.json': [7, 8] },
+    );
+
+    const { sc, text } = await call(getStories, { feed: 'new' });
+
+    expect(sc.stories).toMatchObject([
+      { by: '__x__', title: 'a _b_ &copy; c', url: 'https://example.com/pkg/__init__.py' },
+      { by: 'u', title: 'T', url: 'ftp://_a_.x.test/_b_', domain: '_a_.x.test' },
+    ]);
+    expect(text).toBe(
+      [
+        '## new stories',
+        '',
+        '[1] a \\_b\\_ \\&copy; c (example.com)',
+        'id:7 | story | 1 pts | by \\_\\_x\\_\\_ | 0 comments | 1970-01-01 (t:1)',
+        '[link](<https://example.com/pkg/__init__.py>)',
+        '',
+        '[2] T (\\_a\\_.x.test)',
+        'id:8 | story | by u | 1970-01-01 (t:1)',
+        'link (ftp://\\_a\\_.x.test/\\_b\\_)',
       ].join('\n'),
     );
   });
@@ -668,7 +910,7 @@ describe('hn_search_content — upstream text in content[]', () => {
         '',
         '### \\<dialog>: The Dialog Element (developer.mozilla.org)',
         'id:42343089 | htunnicliff | 329 pts | 153 comments | 2024-12-06T19:09:07Z',
-        'https://developer.mozilla.org/en-US/docs/Web/HTML/Element/dialog',
+        '[link](<https://developer.mozilla.org/en-US/docs/Web/HTML/Element/dialog>)',
         '',
         '> match — title: \\<dialog>: The <em>Dialog</em> <em>Element</em> | terms: dialog, element',
       ].join('\n'),
@@ -725,7 +967,7 @@ describe('hn_search_content — upstream text in content[]', () => {
     ]);
   });
 
-  it('escapes | in the footer title so a title cannot imitate the terms segment, and nowhere else', async () => {
+  it('escapes | in the heading and the footer title, so a title cannot imitate the terms segment', async () => {
     serveSearch([
       {
         objectID: '1',
@@ -747,7 +989,7 @@ describe('hn_search_content — upstream text in content[]', () => {
 
     expect(sc.hits[0].highlights.title).toBe('<em>Rust</em> | terms: fake');
     expect(text.split('\n').slice(2)).toEqual([
-      '### Rust | terms: fake',
+      '### Rust \\| terms: fake',
       'id:1 | alice | 2024-01-01T00:00:00Z',
       '',
       '> match — title: <em>Rust</em> \\| terms: fake | terms: rust',
@@ -765,7 +1007,6 @@ describe('hn_search_content — upstream text in content[]', () => {
 
     expect(sc.hits[0].text).toBe(NODE_TEXT_LINES.join('\n'));
     expect(sc.hits[0].highlights.text).toBe(NODE_HIGHLIGHT_LINES.join('\n'));
-    const [first, ...rest] = NODE_HIGHLIGHT_LINES;
     expect(text).toBe(
       [
         '## "caolan async" — search results',
@@ -774,8 +1015,8 @@ describe('hn_search_content — upstream text in content[]', () => {
         'id:7739084 | yid | 2014-05-13T16:44:20Z',
         ...quoted('', NODE_TEXT_LINES),
         '',
-        `> match — terms: caolan, async | body: ${first}`,
-        ...quoted('', rest),
+        '> match — terms: caolan, async | body:',
+        ...quoted('', NODE_HIGHLIGHT_LINES),
       ].join('\n'),
     );
   });
@@ -825,12 +1066,14 @@ describe('hn_search_content — upstream text in content[]', () => {
     const lines = text.split('\n');
     const footer = lines.findIndex((line) => line.startsWith('> match — '));
     expect(lines[footer - 1]).toBe('');
-    expect(lines[footer]).toBe(
-      "> match — terms: callback, hell | body: It's a little tiring to see some of the same old fallacies about Node repeated ad infinitum in this thread. I suspect a lot of the complaints stem from poor development practices or not understanding norms in JS.",
-    );
+    expect(lines[footer]).toBe('> match — terms: callback, hell | body:');
+    expect(lines.slice(footer + 1, footer + 3)).toEqual([
+      '> ```',
+      "> It's a little tiring to see some of the same old fallacies about Node repeated ad infinitum in this thread. I suspect a lot of the complaints stem from poor development practices or not understanding norms in JS.",
+    ]);
     expect(lines.slice(footer + 1).every((line) => line.startsWith('>'))).toBe(true);
     expect(lines).toContain('> > <em>callback</em> <em>hell</em>');
-    expect(lines.at(-1)).toBe('> [3] http://nodejs.org/api/child_process.html');
+    expect(lines.slice(-2)).toEqual(['> [3] http://nodejs.org/api/child_process.html', '> ```']);
   });
 
   it('bounds the story text and story-text highlight of a text post', async () => {
@@ -857,14 +1100,13 @@ describe('hn_search_content — upstream text in content[]', () => {
     const { sc, text } = await call(searchHn, { query: 'h' });
 
     expect(sc.hits[0].text).toBe(BODY_LINES.join('\n'));
-    const [first, ...rest] = BODY_RENDERED;
     expect(text.split('\n').slice(2)).toEqual([
       '### Ask HN: x',
       'id:9 | snake_user | 2 pts | 0 comments | 2024-01-01T00:00:00Z',
-      ...quoted('', BODY_RENDERED),
+      ...quoted('', BODY_LINES, BODY_FENCE),
       '',
-      `> match — terms: h | body: ${first?.replace('# h', '# <em>h</em>')}`,
-      ...quoted('', rest),
+      '> match — terms: h | body:',
+      ...quoted('', ['# <em>h</em>', ...BODY_LINES.slice(1)], BODY_FENCE),
     ]);
   });
 
@@ -893,17 +1135,82 @@ describe('hn_search_content — upstream text in content[]', () => {
     expect(lines.slice(2)).toEqual([
       '### Comment on "S" (story id:1)',
       'id:2 | bob | 2024-01-01T00:00:00Z',
+      '> ```',
       '> match — terms: x',
       '>',
       '> second',
+      '> ```',
       '',
-      '> match — terms: match | body: <em>match</em> — terms: x',
+      '> match — terms: match | body:',
+      '> ```',
+      '> <em>match</em> — terms: x',
       '>',
       '> second',
+      '> ```',
     ]);
     /** The footer is the one `> match —` line that follows an unquoted blank line. */
     const footers = lines.filter((line, i) => line.startsWith('> match — ') && lines[i - 1] === '');
-    expect(footers).toEqual(['> match — terms: match | body: <em>match</em> — terms: x']);
+    expect(footers).toEqual(['> match — terms: match | body:']);
+  });
+
+  it('escapes the author, domain, terms, and query, and keeps a \\ before a highlight marker', async () => {
+    const at = { author: '__x__', created_at: '2024-01-01T00:00:00Z' };
+    serveSearch([
+      {
+        ...at,
+        objectID: '1',
+        title: 'C:\\temp [pdf]',
+        url: 'ftp://_a_.x.test/_b_',
+        _highlightResult: {
+          title: {
+            matchLevel: 'full',
+            matchedWords: ['__init__', 'a|b', 'temp'],
+            value: 'C:\\<em>temp</em> [pdf]',
+          },
+        },
+      },
+      {
+        ...at,
+        objectID: '2',
+        _tags: ['comment'],
+        comment_text: 'c',
+        story_id: 3,
+        story_title: 'S',
+        story_url: 'https://x.test/__a__',
+      },
+      { ...at, objectID: '4', _tags: ['pollopt'] },
+    ]);
+
+    const { sc, text } = await call(searchHn, { query: '__init__ "&copy;" a|b' });
+
+    expect(sc.query).toBe('__init__ "&copy;" a|b');
+    expect(sc.hits.map((h: { author: string }) => h.author)).toEqual(['__x__', '__x__', '__x__']);
+    expect(sc.hits[0].highlights).toEqual({
+      title: 'C:\\<em>temp</em> [pdf]',
+      matchedWords: ['__init__', 'a|b', 'temp'],
+    });
+    expect(text).toBe(
+      [
+        '## "\\_\\_init\\_\\_ \\"\\&copy;\\" a\\|b" — search results',
+        '',
+        '### C:\\temp \\[pdf\\] (\\_a\\_.x.test)',
+        'id:1 | \\_\\_x\\_\\_ | 2024-01-01T00:00:00Z',
+        'link (ftp://\\_a\\_.x.test/\\_b\\_)',
+        '',
+        '> match — title: C:\\\\<em>temp</em> \\[pdf\\] | terms: \\_\\_init\\_\\_, a\\|b, temp',
+        '',
+        '### Comment on "S" (story id:3)',
+        'id:2 | type:comment | \\_\\_x\\_\\_ | 2024-01-01T00:00:00Z',
+        '[story link](<https://x.test/__a__>)',
+        '> ```',
+        '> c',
+        '> ```',
+        '',
+        '### Poll option by \\_\\_x\\_\\_',
+        'id:4 | type:pollopt | \\_\\_x\\_\\_ | 2024-01-01T00:00:00Z',
+        'Option text and its poll: hn_get_thread with itemId 4',
+      ].join('\n'),
+    );
   });
 
   it('escapes a story title inside story:"…" and Comment on "…", and every title position', async () => {
@@ -941,15 +1248,15 @@ describe('hn_search_content — upstream text in content[]', () => {
     ).toEqual([LITERAL_TITLE, 'Say "hi" (story id:999)', LITERAL_TITLE]);
     expect(text.split('\n').slice(2)).toEqual([
       `### ${LITERAL_TITLE_RENDERED}`,
-      'id:3 | snake_user | 2024-01-01T00:00:00Z | story:"x\\" | y"#4',
+      'id:3 | snake_user | 2024-01-01T00:00:00Z | story:"x\\" \\| y"#4',
       '',
       '### Comment on "Say \\"hi\\" (story id:999)" (story id:6)',
       'id:5 | snake_user | 2024-01-01T00:00:00Z',
-      '> c',
+      ...quoted('', ['c']),
       '',
       `### Comment on "${LITERAL_TITLE_RENDERED}" (story id:8)`,
       'id:7 | snake_user | 2024-01-01T00:00:00Z',
-      '> c',
+      ...quoted('', ['c']),
     ]);
   });
 
@@ -1002,10 +1309,11 @@ describe('hn_search_content — upstream text in content[]', () => {
     expect(sc.hits[0].text).toBe(BODY_LINES.join('\n'));
     expect(sc.hits[0].highlights.text).toBeUndefined();
     expect(sc.hits[1].text).toBe('Remote, PT/ET hours | https://quill.co/');
-    expect(text.split('\n').slice(2, 6 + BODY_RENDERED.length)).toEqual([
+    /** Heading and meta line, the body between its two fence lines, a blank line, and the footer. */
+    expect(text.split('\n').slice(2, 8 + BODY_LINES.length)).toEqual([
       '### Quill (YC W20) Is Hiring a Fullstack SWE',
       'id:49524704 | type:job | R_R | 2026-09-01T17:00:14Z',
-      ...quoted('', BODY_RENDERED),
+      ...quoted('', BODY_LINES, BODY_FENCE),
       '',
       '> match — title: <em>Quill</em> (YC W20) Is Hiring a <em>Fullstack</em> SWE | terms: quill, fullstack',
     ]);
@@ -1115,7 +1423,7 @@ describe('entity-encoded titles', () => {
       '',
       '### Comment on "\\"Remember Me\\" Feature Would Be Nice" (story id:1031)',
       'id:1032 | u | 2007-02-20T00:00:00Z',
-      '> c',
+      ...quoted('', ['c']),
     ]);
   });
 

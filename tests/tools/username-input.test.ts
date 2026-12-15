@@ -7,6 +7,7 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { describe, expect, it } from 'vitest';
 import {
   firebaseUsernameInput,
+  searchAuthorInput,
   USERNAME_WHITESPACE_MESSAGE,
   usernameInput,
 } from '@/mcp-server/tools/username-input.js';
@@ -14,6 +15,7 @@ import { expectLinearCpu } from '../helpers/cpu-time.js';
 
 const schema = usernameInput('pass an HN username.');
 const firebaseSchema = firebaseUsernameInput('pass an HN username.');
+const authorSchema = searchAuthorInput('pass an HN username.');
 
 /** The messages a rejected `input` carries. */
 function messagesFor(input: string, target = schema): string[] {
@@ -197,6 +199,88 @@ describe('firebaseUsernameInput', () => {
     'stays linear on %s',
     (_label, make) => {
       expectLinearCpu({ make, run: (input) => void firebaseSchema.safeParse(input) });
+    },
+    120_000,
+  );
+
+  it('leaves a comma and a closing parenthesis to the profile lookup', () => {
+    for (const input of ['pg,story', 'pg)']) {
+      expect(firebaseSchema.parse(input)).toBe(input);
+    }
+  });
+});
+
+describe('searchAuthorInput', () => {
+  const COMMA =
+    'contains "," — author takes one account name, from a by or author field. Make one call per account, and use tags to filter by type.';
+  const PARENTHESIS = 'contains ")" — author takes one account name, from a by or author field.';
+
+  it.each([
+    ['a bare name', 'pg', 'pg'],
+    ['a handle inside whitespace', ' @pg ', 'pg'],
+    ['mixed case', 'Animats', 'Animats'],
+    ['dashes and underscores', 'a-b_c', 'a-b_c'],
+    ['only the first of two leading @', '@@pg', '@pg'],
+  ])('reads %s identically to usernameInput', (_label, input, expected) => {
+    expect(authorSchema.parse(input)).toBe(expected);
+  });
+
+  it('accepts every other ASCII character that is not whitespace', () => {
+    for (let code = 0; code < 0x80; code++) {
+      const char = String.fromCharCode(code);
+      if (/\s/.test(char) || char === ',' || char === ')') continue;
+      for (const input of [`p${char}g`, `pg${char}`]) {
+        expect(authorSchema.parse(input), `U+${code.toString(16)}`).toBe(input);
+      }
+    }
+  });
+
+  it.each(['，', '）', '﹐', '﹚', '、', '،', '⁾', '₎', '❩', '​', '́'])(
+    'accepts the look-alike %j, which the index matches to no one',
+    (char) => {
+      expect(authorSchema.parse(`pg${char}story`)).toBe(`pg${char}story`);
+      expect(authorSchema.parse(`pg${char}`)).toBe(`pg${char}`);
+    },
+  );
+
+  it.each([
+    ['a comma between two values', 'pg,story', [COMMA]],
+    ['a trailing comma', 'pg,', [COMMA]],
+    ['a comma alone', ',', [COMMA]],
+    ['several commas, named once', 'a,b,c', [COMMA]],
+    ['a comma after the @ strip', '@pg,story', [COMMA]],
+    ['a trailing parenthesis', 'pg)', [PARENTHESIS]],
+    ['a parenthesis alone', ')', [PARENTHESIS]],
+    ['both characters', 'a,b)', [COMMA, PARENTHESIS]],
+    ['a comma and a space', 'pg, dang', [USERNAME_WHITESPACE_MESSAGE, COMMA]],
+    ['a parenthesis and a space', 'Paul (pg)', [USERNAME_WHITESPACE_MESSAGE, PARENTHESIS]],
+  ])('rejects %s (%j)', (_label, input, messages) => {
+    expect(messagesFor(input, authorSchema)).toEqual(messages);
+  });
+
+  it('keeps the single whitespace and blank messages of usernameInput', () => {
+    expect(messagesFor('Paul Graham', authorSchema)).toEqual([USERNAME_WHITESPACE_MESSAGE]);
+    expect(messagesFor(' @ ', authorSchema)).toEqual([
+      'blank after trimming whitespace and a leading @ — pass an HN username.',
+    ]);
+  });
+
+  it('advertises exactly a string with minLength 1 (default and io: input)', () => {
+    for (const options of [undefined, { io: 'input' as const }]) {
+      const { $schema: _dialect, ...advertised } = z.toJSONSchema(authorSchema, options);
+      expect(advertised).toStrictEqual({ type: 'string', minLength: 1 });
+    }
+  });
+
+  it.each([
+    ['a long valid name', (chars: number) => 'a'.repeat(chars)],
+    ['a long run of commas', (chars: number) => ','.repeat(chars)],
+    ['a long name ending in a parenthesis', (chars: number) => `${'a'.repeat(chars)})`],
+    ['breaks throughout', (chars: number) => 'a \r\n'.repeat(Math.ceil(chars / 4))],
+  ])(
+    'stays linear on %s',
+    (_label, make) => {
+      expectLinearCpu({ make, run: (input) => void authorSchema.safeParse(input) });
     },
     120_000,
   );

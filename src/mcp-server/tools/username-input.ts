@@ -4,8 +4,10 @@
  * one leading `@` dropped, then refused when blank or still holding whitespace.
  * `hn_get_user` layers a check for Firebase Realtime Database forbidden path
  * characters (`.`, `#`, `$`, `[`, `]`, `/`, and non-whitespace ASCII control
- * characters) because its lookup hits Firebase `/user/<name>.json`, whereas
- * `hn_search_content` queries Algolia, which safely returns zero hits for them.
+ * characters) because its lookup hits Firebase `/user/<name>.json`.
+ * `hn_search_content` sends the name inside an Algolia tag filter, which answers
+ * those characters with zero hits; it layers a check for the two characters that
+ * filter reads as syntax instead, `,` and `)`.
  * @module mcp-server/tools/username-input
  */
 
@@ -88,4 +90,25 @@ export function firebaseUsernameInput(blankRecovery: string) {
       });
     }
   });
+}
+
+/**
+ * {@link usernameInput} extended with Algolia tag-filter validation for
+ * `hn_search_content`'s `author`, which is sent as `author_<name>` in a
+ * comma-separated tag list. Algolia reads a `,` in the name as the next filter
+ * (`pg,story` searches pg's stories, `pg,-story` everything else by pg) and
+ * ignores a trailing `)`, so either can answer for an account other than the
+ * one named. Any other character a username cannot hold matches nothing, so it
+ * goes through. The advertised JSON Schema stays `{ type: 'string', minLength: 1 }`.
+ */
+export function searchAuthorInput(blankRecovery: string) {
+  return usernameInput(blankRecovery)
+    .refine(
+      (name) => !name.includes(','),
+      'contains "," — author takes one account name, from a by or author field. Make one call per account, and use tags to filter by type.',
+    )
+    .refine(
+      (name) => !name.includes(')'),
+      'contains ")" — author takes one account name, from a by or author field.',
+    );
 }

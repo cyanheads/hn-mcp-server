@@ -46,6 +46,12 @@ export interface AlgoliaResponse {
   nbHits: number;
   nbPages: number;
   page: number;
+  /**
+   * The query as Algolia tokenized it, `""` when it found no searchable term.
+   * Returned only under `getRankingInfo=1`, and absent on a page past the
+   * 1,000-hit ceiling.
+   */
+  parsedQuery?: string;
 }
 
 /**
@@ -71,10 +77,11 @@ export interface AlgoliaHit {
   };
   /** One item type (`story`, `comment`, `poll`, `pollopt`, or `job`), plus `author_<name>`, `story_<id>`, and story subsets such as `ask_hn`. */
   _tags?: string[];
-  author: string;
+  /** Absent on about 26,900 records HN left bare, tagged `author_None`; nearly all are stories that also lack `title` and `created_at`. */
+  author?: string | null;
   comment_text?: string | null;
-  created_at: string;
-  created_at_i: number;
+  created_at?: string | null;
+  created_at_i?: number | null;
   /** A job's description (HTML). Not searched or highlighted. */
   job_text?: string | null;
   num_comments?: number | null;
@@ -88,5 +95,7 @@ export interface AlgoliaHit {
   /** The link of a comment's story; absent or `""` when the story is a text post. Comment records only. */
   story_url?: string | null;
   title?: string | null;
+  /** When Algolia last wrote this record (ISO 8601). Not an HN edit time: records years old share the day of a bulk re-index. */
+  updated_at?: string | null;
   url?: string | null;
 }

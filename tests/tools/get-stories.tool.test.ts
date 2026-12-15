@@ -4,10 +4,11 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, rateLimited } from '@cyanheads/mcp-ts-core/errors';
 import {
   createMockContext as createFrameworkMockContext,
   getEnrichment,
+  type MockContextLogger,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -42,6 +43,7 @@ import {
   stubHangAroundRateLimit,
   stubHnApi,
 } from '../helpers/hn-api-stub.js';
+import { parseStrictLimits } from '../helpers/strict-limits.js';
 
 rejectUnmockedFetch();
 
@@ -94,14 +96,11 @@ describe('getStories', () => {
       expect(parsed).toEqual({ feed: 'top', count: 30, offset: 0 });
     });
 
-    it('rejects count out of range', () => {
+    it('accepts a count of 1 or more, above the per-call cap included', () => {
       expect(() => getStories.input.parse({ feed: 'top', count: 0 })).toThrow();
-      expect(() => getStories.input.parse({ feed: 'top', count: 1001 })).toThrow();
-    });
-
-    it('accepts count above the per-call cap up to the 1,000 ceiling', () => {
+      expect(getStories.input.parse({ feed: 'top', count: 1 }).count).toBe(1);
       expect(getStories.input.parse({ feed: 'top', count: 101 }).count).toBe(101);
-      expect(getStories.input.parse({ feed: 'top', count: 1000 }).count).toBe(1000);
+      expect(getStories.input.parse({ feed: 'top', count: 1001 }).count).toBe(1001);
     });
 
     it('rejects invalid feed value', () => {
@@ -416,7 +415,7 @@ describe('getStories', () => {
       expect(text).toContain('[1] Test Story (example.com)');
       expect(text).toContain('200 pts | by author | 55 comments');
       expect(text).toContain('id:1');
-      expect(text).toContain('https://example.com');
+      expect(text).toContain('\n[link](<https://example.com>)');
     });
 
     it('omits domain parens when domain is absent', () => {
@@ -484,7 +483,7 @@ describe('getStories', () => {
       const text = firstText(blocks);
       expect(text).toContain('[1] Ask HN: Something');
       expect(text).toContain('75 pts | by curious | 30 comments');
-      expect(text).not.toMatch(/\nhttps?:/);
+      expect(text).not.toMatch(/https?:|link/);
     });
   });
 });
@@ -752,7 +751,7 @@ describe('getStories — count above the per-call cap', () => {
     expect(contentText(result)).toContain(sc.notice as string);
   });
 
-  it('serves the 1,000 ceiling as the first 100 stories of the window asked for', async () => {
+  it('serves count: 1000 as the first 100 stories of the window asked for', async () => {
     const result = await call({ feed: 'best', count: 1000, offset: 200 });
     const sc = structured(result);
     const stories = sc.stories as { id: number }[];
@@ -765,23 +764,66 @@ describe('getStories — count above the per-call cap', () => {
     expect(contentText(result)).toContain(sc.notice as string);
   });
 
-  it('rejects count above the 1,000 ceiling before any upstream call', async () => {
-    const result = await call({ feed: 'top', count: 1001 });
+  it.each([1001, Number.MAX_SAFE_INTEGER])(
+    'serves count: %i exactly as 100, adding only the over-cap sentence before the next offset',
+    async (count) => {
+      const atCap = await call({ feed: 'top', count: 100 });
+      const overCap = await call({ feed: 'top', count });
+      const { notice: atNotice, ...atRest } = structured(atCap);
+      const { notice: overNotice, ...overRest } = structured(overCap);
+
+      expect(mockService.fetchItems).toHaveBeenLastCalledWith(
+        feed500.slice(0, 100),
+        expect.anything(),
+        expect.any(Number),
+      );
+      expect(overRest).toEqual(atRest);
+      expect(overNotice).toBe(
+        `Showing items 1–100 of 500 in the top feed. count ${count} is above the per-call cap of 100, so this call served count: 100. Pass offset: 100 for the next page.`,
+      );
+      expect(contentText(overCap)).toBe(
+        contentText(atCap).replace(atNotice as string, overNotice as string),
+      );
+    },
+  );
+
+  it('logs a clamped count by tool and parameter, and nothing for a count at the cap', async () => {
+    const clamps = async (count: number) => {
+      const ctx = createMockContext();
+      await getStories.handler(getStories.input.parse({ feed: 'top', count }), ctx);
+      return (ctx.log as MockContextLogger).calls.filter((c) => c.msg.includes('per-call cap'));
+    };
+
+    expect(await clamps(100)).toEqual([]);
+    expect(await clamps(101)).toEqual([
+      {
+        level: 'info',
+        msg: 'Served a size input at its per-call cap',
+        data: { tool: 'hn_get_stories', param: 'count', requested: 101, cap: 100 },
+      },
+    ]);
+  });
+
+  it.each([
+    [0, 'Too small: expected number to be >=1'],
+    [-1, 'Too small: expected number to be >=1'],
+    [1.5, 'Invalid input: expected int, received number'],
+    [1e20, 'Too big: expected int to be <=9007199254740991'],
+  ])('rejects count: %s before any upstream call', async (count, message) => {
+    const result = await call({ feed: 'top', count });
 
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({
       error: {
         code: JsonRpcErrorCode.InvalidParams,
-        data: {
-          reason: 'invalid_arguments',
-          issues: [{ path: ['count'], code: 'too_big', maximum: 1000 }],
-        },
+        data: { reason: 'invalid_arguments', issues: { 0: { path: ['count'], message } } },
       },
     });
+    expect(contentText(result)).toContain(`count: ${message}`);
     expect(mockService.fetchFeed).not.toHaveBeenCalled();
   });
 
-  it('adds nothing when the capped page already reaches the end of the feed', async () => {
+  it('names the cap on a capped page that reaches the end of the feed, still terminal', async () => {
     const result = await call({ feed: 'top', count: 150, offset: 450 });
     const sc = structured(result);
 
@@ -795,16 +837,61 @@ describe('getStories — count above the per-call cap', () => {
     expect(sc).not.toHaveProperty('truncated');
     expect(sc).not.toHaveProperty('shown');
     expect(sc).not.toHaveProperty('cap');
+    expect(sc.notice).toBe(
+      'count 150 is above the per-call cap of 100, so this call served count: 100.',
+    );
+    expect(contentText(result)).toContain(sc.notice as string);
+  });
+
+  it('adds nothing to a last page read at the cap itself', async () => {
+    const sc = structured(await call({ feed: 'top', count: 100, offset: 450 }));
+
+    expect(sc.hasMore).toBe(false);
     expect(sc).not.toHaveProperty('notice');
   });
 
-  it('keeps the offset-past-end notice alone when an over-cap count starts past the end', async () => {
-    const sc = structured(await call({ feed: 'top', count: 500, offset: 600 }));
+  it('follows the offset-past-end notice with the over-cap sentence', async () => {
+    const result = await call({ feed: 'top', count: 500, offset: 600 });
+    const sc = structured(result);
 
     expect(sc.stories).toEqual([]);
     expect(sc.notice).toBe(
-      'Offset 600 is past the end of the top feed (500 items). Reset offset below 500.',
+      'Offset 600 is past the end of the top feed (500 items). Reset offset below 500. count 500 is above the per-call cap of 100, so this call served count: 100.',
     );
+    expect(contentText(result)).toContain(sc.notice as string);
+  });
+
+  it('follows the empty-feed notice with the over-cap sentence', async () => {
+    mockService.fetchFeed.mockResolvedValue([]);
+    const sc = structured(await call({ feed: 'jobs', count: 101 }));
+
+    expect(sc.notice).toBe(
+      'jobs feed is empty. count 101 is above the per-call cap of 100, so this call served count: 100.',
+    );
+  });
+
+  it('carries every sentence on a last page: omitted count, over-cap, then the failure and its wait', async () => {
+    mockService.fetchItems.mockImplementation(async (ids) => [
+      {
+        kind: 'failed',
+        id: ids[0]!,
+        error: rateLimited('throttled', {
+          reason: 'upstream_rate_limited',
+          retryAfter: '7',
+        }),
+      },
+      ...slotsOf([makeItem({ id: ids[1]!, dead: true })]),
+      ...slotsOf(ids.slice(2).map((id) => makeItem({ id }))),
+    ]);
+
+    const result = await call({ feed: 'top', count: 250, offset: 450 });
+    const sc = structured(result);
+
+    expect(sc.failedIds).toEqual([451]);
+    expect(sc.notice).toBe(
+      '1 of the 50 items on this page is omitted: 1 dead. count 250 is above the per-call cap of 100, so this call served count: 100. Could not fetch 1 of 50 items on this page (id 451). The HN API is rate-limiting this server: wait 7 seconds before retrying. Retry with offset: 450, or pass an id as itemId to hn_get_thread to fetch that story alone.',
+    );
+    expect(contentText(result)).toContain(sc.notice as string);
   });
 
   it('keeps the failure retry and the next offset beside the over-cap sentence', async () => {
@@ -836,13 +923,54 @@ describe('getStories — count above the per-call cap', () => {
     );
   });
 
-  it('advertises the 1,000 ceiling and describes the per-call cap', () => {
+  it('advertises no maximum and describes the per-call cap', () => {
     const schema = z.toJSONSchema(getStories.input) as {
       properties: Record<string, { maximum?: number; description?: string }>;
     };
-    expect(schema.properties.count?.maximum).toBe(1000);
-    expect(schema.properties.count?.description).toBe(
-      'Number of stories to return, at most 100 per call. A larger value is served at 100, and the notice names the offset for the next page. Larger counts take longer.',
+    expect(schema.properties.count).toEqual({
+      type: 'integer',
+      minimum: 1,
+      default: 30,
+      description:
+        'Number of stories to return, at most 100 per call. A larger value is served at 100, and the notice names the offset for the next page. Larger counts take longer.',
+    });
+  });
+
+  it('advertises and enforces 100 under HN_CLAMP_LIMITS=false, serving 100 with no sentence', async () => {
+    await parseStrictLimits();
+    const { getStories: strict } = await import(
+      '@/mcp-server/tools/definitions/get-stories.tool.js'
+    );
+    const service = await import('@/services/hn/hn-service.js');
+    vi.mocked(service.getHnService).mockReturnValue(mockService as any);
+
+    const schema = z.toJSONSchema(strict.input) as { properties: Record<string, unknown> };
+    expect(schema.properties.count).toEqual({
+      type: 'integer',
+      minimum: 1,
+      maximum: 100,
+      default: 30,
+      description: 'Number of stories to return, at most 100 per call. Larger counts take longer.',
+    });
+
+    const rejected = await runToolContract(strict, { feed: 'top', count: 101 });
+    expect(rejected.isError).toBe(true);
+    expect(rejected.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.InvalidParams,
+        data: {
+          reason: 'invalid_arguments',
+          issues: [{ path: ['count'], code: 'too_big', maximum: 100 }],
+        },
+      },
+    });
+    expect(contentText(rejected)).toContain('count: Too big: expected number to be <=100');
+    expect(mockService.fetchFeed).not.toHaveBeenCalled();
+
+    const served = structured(await runToolContract(strict, { feed: 'top', count: 100 }));
+    expect(served.stories).toHaveLength(100);
+    expect(served.notice).toBe(
+      'Showing items 1–100 of 500 in the top feed. Pass offset: 100 for the next page.',
     );
   });
 });
@@ -875,11 +1003,12 @@ describe('getStories — output descriptions', () => {
     );
   });
 
-  it('describes the notice as counting omitted items, absent only when nothing was omitted or failed', () => {
+  it('describes the notice as counting omitted items, absent only when nothing was omitted, failed, or capped', () => {
     const { description } = getStories.enrichment!.notice!;
     expect(description).toMatch(/how many items on this page were omitted, by kind/);
+    expect(description).toMatch(/how long to wait first when the HN API rate-limited any/);
     expect(description).toMatch(
-      /Absent on the last page of a non-empty result when nothing on it was omitted or failed\.$/,
+      /Absent on the last page of a non-empty result when nothing on it was omitted or failed and count was not above the cap\.$/,
     );
   });
 
@@ -1030,11 +1159,31 @@ describe('getStories — partial item failures', () => {
     vi.mocked(getHnService).mockReturnValue(new HnService(1));
     const { requested } = feed([1, 2, 3, 4], { 2: httpStatus(429, { 'Retry-After': '120' }) });
 
-    const sc = structured(await call({ feed: 'top', count: 4 }));
+    const result = await call({ feed: 'top', count: 4 });
+    const sc = structured(result);
 
     expect(requested()).toEqual(['/topstories.json', '/item/1.json', '/item/2.json']);
     expect((sc.stories as Array<{ id: number }>).map((s) => s.id)).toEqual([1]);
     expect(sc.failedIds).toEqual([2, 3, 4]);
+    const notice =
+      'Could not fetch 3 of 4 items on this page (ids 2, 3, 4). The HN API is rate-limiting this server: wait 120 seconds before retrying. Retry with offset: 0, or pass an id as itemId to hn_get_thread to fetch that story alone.';
+    expect(sc.notice).toBe(notice);
+    expect(contentText(result)).toContain(notice);
+  });
+
+  it('names the wait between the omitted count and the next page when a later page is partly throttled', async () => {
+    feed([1, 2, 3, 4, 5, 6, 7], {
+      4: story(4, { deleted: true }),
+      5: httpStatus(429, { 'Retry-After': '120' }),
+    });
+
+    const sc = structured(await call({ feed: 'top', count: 3, offset: 3 }));
+
+    expect((sc.stories as Array<{ id: number }>).map((s) => s.id)).toEqual([6]);
+    expect(sc).toMatchObject({ failedIds: [5], hasMore: true, shown: 1, cap: 3 });
+    expect(sc.notice).toBe(
+      'Showing items 4–6 of 7 in the top feed. 1 of the 3 items on this page is omitted: 1 deleted. Could not fetch 1 of 3 items on this page (id 5). The HN API is rate-limiting this server: wait 120 seconds before retrying. Retry with offset: 3, or pass an id as itemId to hn_get_thread to fetch that story alone. Pass offset: 6 for the next page, or raise count (max 100).',
+    );
   });
 
   it('carries no failure field or failure notice when every item loaded', async () => {
@@ -1391,6 +1540,27 @@ describe('getStories — the per-call time budget', () => {
     );
   });
 
+  it('names the budget, then the rate limit, when each cost the page an item', async () => {
+    /** The feed answers at 9 s; 51 is throttled at once and 52 hangs until the budget cuts it. */
+    stubHnApi({
+      '/newstories.json': stall(9_000, [1, 51, 52]),
+      '/item/1.json': { id: 1, type: 'story', title: 'T1', by: 'a', score: 1 },
+      '/item/51.json': httpStatus(429, { 'Retry-After': '120' }),
+      '/item/52.json': HUNG,
+    });
+
+    const { result, settledAfter } = await timedCall({ feed: 'new' });
+    const sc = structured(result);
+
+    expect(settledAfter).toBe(50_000);
+    expect(storyIds(sc)).toEqual([1]);
+    expect(sc.failedIds).toEqual([51, 52]);
+    const notice =
+      "Could not fetch 2 of 3 items on this page (ids 51, 52). This call's 50-second time budget ran out before 1 of them loaded. The HN API is rate-limiting this server: wait 120 seconds before retrying. Retry with offset: 0, or pass an id as itemId to hn_get_thread to fetch that story alone.";
+    expect(sc.notice).toBe(notice);
+    expect(contentText(result)).toContain(notice);
+  });
+
   /** The structuredContent error of a failed call. */
   const wireError = (result: ToolResult) => {
     expect(result.isError).toBe(true);
@@ -1402,7 +1572,7 @@ describe('getStories — the per-call time budget', () => {
   };
 
   const NO_RESPONSE_RECOVERY =
-    'Retry the same call after a short delay; when the time budget cut any of the items, pass a smaller count so fewer items share it.';
+    'Retry the same call after a short delay; when the time budget cut any of the items, pass a smaller count (a call fetches at most 100) so fewer items share it.';
 
   it('fails upstream_no_response at the budget when every story hangs, starting nothing past it', async () => {
     const { requested } = topFeed(30, ids(30));
@@ -1612,8 +1782,19 @@ describe('getStories — inputAliases', () => {
     expect(mockService.fetchFeed).not.toHaveBeenCalled();
   });
 
-  it('rejects an invalid value under limit with count validation error and alias note', async () => {
+  it('serves an over-cap limit at the cap, naming count as the parameter', async () => {
     const result = await call({ feed: 'top', limit: 1001 });
+    const sc = structured(result);
+
+    expect(sc.stories).toHaveLength(50);
+    expect(sc.notice).toBe(
+      'count 1001 is above the per-call cap of 100, so this call served count: 100.',
+    );
+    expect(contentText(result)).toContain(sc.notice as string);
+  });
+
+  it('rejects an invalid value under limit with count validation error and alias note', async () => {
+    const result = await call({ feed: 'top', limit: 0 });
     expect(result.isError).toBe(true);
     const error = (
       result.structuredContent as {

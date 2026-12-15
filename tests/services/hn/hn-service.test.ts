@@ -20,6 +20,7 @@ import {
   isDeadlineCut,
   normalizeUrl,
   omittedSentence,
+  rateLimitSentence,
   settlePage,
   stripHtml,
   stripHtmlPreservingEm,
@@ -203,6 +204,61 @@ describe('stripHtml — code blocks', () => {
 
   it('leaves an unclosed code opener as stripped text', () => {
     expect(stripHtml('a <pre><code>b')).toBe('a b');
+  });
+
+  it.each([
+    ['a block after a paragraph', 'x<p><pre><code>  a\n  b\n</code></pre>', 'x\n\n  a\n  b'],
+    ['a block between paragraphs', 'x<p><pre><code>  a\n</code></pre><p>y', 'x\n\n  a\n\n\ny'],
+    ['spaces at the edges of prose', '  x &amp; y  ', 'x & y'],
+    ['&nbsp; at the edges of prose', '&nbsp; x &nbsp;', 'x'],
+    ['numeric spaces at the edges of prose', '&#32;&#160;<p>x<p>&#xA0;&#10;', 'x'],
+    ['prose around a block', ' &nbsp;x <pre><code>  a</code></pre> y&nbsp; ', 'x   a y'],
+    ['an empty block alone', '<pre><code></code></pre>', ''],
+    ['a block of spaces alone', '<p><pre><code>   </code></pre>', ''],
+    ['a block of blank lines alone', '<pre><code>  \n\n \r\n</code></pre>', ''],
+    ['entities in prose and in code', '&amp;lt;<pre><code>&amp;lt;</code></pre>', '&lt;&lt;'],
+  ])('trims the edges and decodes once: %s', (_label, html, expected) => {
+    expect(stripHtml(html)).toBe(expected);
+    expect(stripHtmlPreservingEm(html)).toBe(expected);
+  });
+
+  /** Item 9939130 opens with a block whose first two lines share one indent. */
+  const CODE_FIRST_COMMENT =
+    '<p><pre><code>  &gt; Since when can memory leaks only be observed from within \n  &gt; the language itself?\n</code></pre>\nThe issue';
+
+  it('keeps the indentation of a first line that is code, in step with the line after it', () => {
+    expect(stripHtml(CODE_FIRST_COMMENT)).toBe(
+      '  > Since when can memory leaks only be observed from within \n  > the language itself?\n\nThe issue',
+    );
+  });
+
+  it.each([
+    ['spaces', '<pre><code>  a\n  b\n</code></pre>', '  a\n  b'],
+    ['a tab', '<pre><code>\ta\n\tb\n</code></pre>', '\ta\n\tb'],
+    ['&#32;', '<pre><code>&#32;&#32;a\n&#32;&#32;b\n</code></pre>', '  a\n  b'],
+    ['&nbsp;', '<pre><code>&nbsp;&nbsp;a\n&nbsp;&nbsp;b\n</code></pre>', '  a\n  b'],
+    ['&#160;', '<pre><code>&#160;a\n</code></pre>', ' a'],
+    ['spaces after blank prose', ' &nbsp;<p>\n<pre><code>  a\n</code></pre>', '  a'],
+    ['spaces after blank code lines', '<pre><code>\n  \r\n\r  a\n  b</code></pre>', '  a\n  b'],
+    [
+      'spaces in the first of two blocks',
+      '<pre><code>  a\n</code></pre><pre><code>  b\n</code></pre>',
+      '  a\n  b',
+    ],
+    [
+      'spaces after a blank first block',
+      '<pre><code> \n</code></pre><pre><code>  b\n</code></pre>',
+      '  b',
+    ],
+  ])('keeps a leading code indent sent as %s', (_label, html, expected) => {
+    expect(stripHtml(html)).toBe(expected);
+    expect(stripHtmlPreservingEm(html)).toBe(expected);
+  });
+
+  it('keeps the indent before a highlight marker on the first code token', () => {
+    expect(
+      stripHtmlPreservingEm('<p><pre><code>  <em>const</em> a = 1;\n  let b;\n</code></pre>'),
+    ).toBe('  <em>const</em> a = 1;\n  let b;');
   });
 });
 
@@ -400,6 +456,19 @@ describe('stripHtml / stripHtmlPreservingEm — worst-case timing', () => {
     ['one long line ending in a break', (n: number) => `${repeat('§1 x')(n)}\ny`],
     ['line breaks throughout', repeat('  \r\n')],
     ['a run of digits', repeat('1')],
+    ['many closed code blocks', repeat('<pre><code>  &gt; x\n</code></pre>')],
+    [
+      'a code block opening with one long run of spaces',
+      (n: number) => `<pre><code>${repeat(' ')(n)}x</code></pre>`,
+    ],
+    [
+      'a code block opening with line breaks throughout',
+      (n: number) => `<pre><code>${repeat('  \r\n')(n)}  x</code></pre>`,
+    ],
+    [
+      'a code block of line breaks and nothing else',
+      (n: number) => `<pre><code>${repeat(' \n')(n)}</code></pre>`,
+    ],
   ])(
     'stays linear on %s',
     (_label, make) => {
@@ -1404,6 +1473,81 @@ describe('omittedSentence', () => {
 });
 
 // ---------------------------------------------------------------------------
+// rateLimitSentence
+// ---------------------------------------------------------------------------
+
+describe('rateLimitSentence', () => {
+  const live: ItemSlot = { kind: 'item', id: 1, item: { id: 1, type: 'story' } };
+  const failed = (id: number, error: unknown): ItemSlot => ({ kind: 'failed', id, error });
+  const limited = (id: number, retryAfter?: string) =>
+    failed(
+      id,
+      new McpError(JsonRpcErrorCode.RateLimited, 'The HN API returned HTTP 429.', {
+        reason: 'upstream_rate_limited',
+        ...(retryAfter && { retryAfter }),
+      }),
+    );
+  const unavailable = (id: number) =>
+    failed(
+      id,
+      new McpError(JsonRpcErrorCode.ServiceUnavailable, 'The HN API returned HTTP 500.', {
+        reason: 'upstream_unavailable',
+      }),
+    );
+  const budgetCut = (id: number) =>
+    failed(id, new McpError(JsonRpcErrorCode.Timeout, 'cut', { reason: 'deadline_exceeded' }));
+
+  it.each<[string, ItemSlot[], string]>([
+    ['delta-seconds', [live, limited(51, '120')], '120 seconds'],
+    [
+      'an HTTP-date',
+      [live, limited(51, 'Wed, 16 Dec 2026 07:28:00 GMT')],
+      'until Wed, 16 Dec 2026 07:28:00 GMT',
+    ],
+    [
+      'Markdown in the header, escaped',
+      [live, limited(51, '**Tue**, [x](y) _soon_')],
+      'until \\*\\*Tue\\*\\*, \\[x\\](y) \\_soon\\_',
+    ],
+    ['no header', [live, limited(51)], 'several seconds'],
+    [
+      'the first of several throttled slots, in input order',
+      [unavailable(50), limited(51, '60'), budgetCut(52), limited(53, '120')],
+      '60 seconds',
+    ],
+  ])('names the wait from %s', (_label, slots, wait) => {
+    expect(rateLimitSentence(slots)).toBe(
+      ` The HN API is rate-limiting this server: wait ${wait} before retrying.`,
+    );
+  });
+
+  it.each<[string, ItemSlot[]]>([
+    ['an empty batch', []],
+    ['live and missing slots', [live, { kind: 'absent', id: 2 }]],
+    [
+      'failures that are not a 429',
+      [live, unavailable(2), budgetCut(3), failed(4, new Error('HTTP 429'))],
+    ],
+  ])('is empty for %s', (_label, slots) => {
+    expect(rateLimitSentence(slots)).toBe('');
+  });
+
+  it.each([
+    ['a repeated opener with no closer', (n: number) => '['.repeat(n)],
+    ['a run of "<" with no ">"', (n: number) => '<'.repeat(n)],
+    ['a long run of digits that is not a number', (n: number) => `${'1'.repeat(n)}x`],
+    ['one long line ending in a break', (n: number) => `${'a '.repeat(n / 2)}\n`],
+    ['line breaks throughout', (n: number) => ' \r\n'.repeat(n / 3)],
+  ])(
+    'stays linear in a Retry-After of %s',
+    (_label, make) => {
+      expectLinearCpu({ make, run: (retryAfter) => rateLimitSentence([limited(1, retryAfter)]) });
+    },
+    120_000,
+  );
+});
+
+// ---------------------------------------------------------------------------
 // HnService.fetchUser — path-segment encoding
 // ---------------------------------------------------------------------------
 
@@ -1589,6 +1733,23 @@ describe('HnService.search URL construction', () => {
     expect(url.searchParams.has('query')).toBe(false);
     expect(url.searchParams.get('tags')).toBe('ask_hn');
   });
+
+  it.each([
+    ['pg', '?hitsPerPage=10&page=0&tags=author_pg'],
+    ['a-b_c', '?hitsPerPage=10&page=0&tags=author_a-b_c'],
+  ])('sends a filter-only search by %s as three params', async (author, expected) => {
+    const url = await requestedUrl({ query: undefined, author });
+    expect(url.search).toBe(expected);
+  });
+
+  it.each(['relevance', 'date'] as const)(
+    'asks for the ranking info, which carries parsedQuery, with a query under sort=%s',
+    async (sort) => {
+      const url = await requestedUrl({ query: '!!!', sort });
+      expect(url.searchParams.get('query')).toBe('!!!');
+      expect(url.searchParams.get('getRankingInfo')).toBe('1');
+    },
+  );
 
   it('builds tags param from tags filter only', async () => {
     const url = await requestedUrl({ tags: 'story' });

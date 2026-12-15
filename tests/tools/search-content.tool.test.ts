@@ -8,11 +8,13 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import {
   createMockContext as createFrameworkMockContext,
   getEnrichment,
+  type MockContextLogger,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AlgoliaResponse } from '@/services/hn/types.js';
 import { expectLinearCpu } from '../helpers/cpu-time.js';
+import { parseStrictLimits } from '../helpers/strict-limits.js';
 
 vi.mock('@/services/hn/hn-service.js', async (importOriginal) => ({
   dateBoundToEpochMs: (await importOriginal<typeof import('@/services/hn/hn-service.js')>())
@@ -568,7 +570,7 @@ describe('hn_search_content view projection', () => {
     expect(hit).toMatchObject({ parentId: 401, storyUrl: 'https://example.com/spec' });
     expect(hit.text).toBeUndefined();
     expect(text).toContain(
-      'id:456 | type:comment | parent:401 | bob | 5 pts | 2024-01-02T00:00:00Z\nhttps://example.com/spec\n\n> match — terms: context, protocol, story',
+      'id:456 | type:comment | parent:401 | bob | 5 pts | 2024-01-02T00:00:00Z\n[story link](<https://example.com/spec>)\n\n> match — terms: context, protocol, story',
     );
     expect(text).not.toContain('worth reading end to end');
   });
@@ -673,7 +675,7 @@ describe('hn_search_content format', () => {
     expect(text).toContain('## "rust" — search results');
     expect(text).toContain('### Rust is Great (rust.dev)');
     expect(text).toContain('id:123 | alice | 200 pts | 80 comments | 2024-06-15');
-    expect(text).toContain('https://rust.dev');
+    expect(text).toContain('\n[link](<https://rust.dev>)');
   });
 
   it('renders highlight metadata as a "match" footer alongside the raw title', () => {
@@ -718,10 +720,42 @@ describe('hn_search_content format', () => {
     });
 
     const text = firstText(content);
-    expect(text).toContain('I think Rust is great');
-    expect(text).toContain('body: I <em>think</em> <em>Rust</em> is great');
-    expect(text).toContain('terms: think, rust');
+    expect(text.split('\n').slice(4)).toEqual([
+      '> ```',
+      '> I think Rust is great',
+      '> ```',
+      '',
+      '> match — terms: think, rust | body:',
+      '> ```',
+      '> I <em>think</em> <em>Rust</em> is great',
+      '> ```',
+    ]);
   });
+
+  it.each([
+    ['title alone', { title: '<em>a</em>', matchedWords: [] }, ['> match — title: <em>a</em>']],
+    ['terms alone', { matchedWords: ['a', 'b'] }, ['> match — terms: a, b']],
+    [
+      'body alone',
+      { text: '<em>a</em>', matchedWords: [] },
+      ['> match — body:', '> ```', '> <em>a</em>', '> ```'],
+    ],
+    [
+      'all three',
+      { title: '<em>a</em>', text: 'x\n<em>a</em>', matchedWords: ['a'] },
+      ['> match — title: <em>a</em> | terms: a | body:', '> ```', '> x', '> <em>a</em>', '> ```'],
+    ],
+  ])(
+    'renders the match footer for %s, its body last on quoted lines of its own',
+    (_label, highlights, footer) => {
+      const content = searchHn.format!({
+        hits: [{ id: 2, title: 'T', author: 'bob', createdAt: '2024-01-01T00:00:00Z', highlights }],
+        query: 'a',
+      });
+
+      expect(firstText(content).split('\n').slice(4)).toEqual(['', ...footer]);
+    },
+  );
 
   it('omits the match footer entirely when highlights is absent', () => {
     const content = searchHn.format!({
@@ -794,8 +828,10 @@ describe('hn_search_content format', () => {
         '',
         '### Comment on "Rust in production" (story id:100)',
         'id:456 | type:comment | parent:401 | bob | 10 pts | 2024-03-20T08:00:00Z',
-        'https://example.com/rust_in*prod',
+        '[story link](<https://example.com/rust_in*prod>)',
+        '> ```',
         '> We run it everywhere.',
+        '> ```',
       ].join('\n'),
     );
   });
@@ -829,8 +865,8 @@ describe('hn_search_content format', () => {
         [
           heading,
           `id:456 | type:${shape.type} | parent:401 | bob | 2024-03-20T08:00:00Z`,
-          'https://example.com/own',
-          'https://example.com/story',
+          '[link](<https://example.com/own>)',
+          '[story link](<https://example.com/story>)',
         ].join('\n'),
       );
     },
@@ -913,9 +949,9 @@ describe('hn_search_content input validation', () => {
     expect(searchHn.input.parse({ query: 'test', tags: 'front_page' }).tags).toBe('front_page');
   });
 
-  it('constrains count to 1-1,000', () => {
+  it('accepts a count of 1 or more, above the per-call cap included', () => {
     expect(() => searchHn.input.parse({ query: 'test', count: 0 })).toThrow();
-    expect(() => searchHn.input.parse({ query: 'test', count: 1001 })).toThrow();
+    expect(searchHn.input.parse({ query: 'test', count: 1001 }).count).toBe(1001);
     expect(searchHn.input.parse({ query: 'test', count: 1 }).count).toBe(1);
     expect(searchHn.input.parse({ query: 'test', count: 50 }).count).toBe(50);
     expect(searchHn.input.parse({ query: 'test', count: 51 }).count).toBe(51);
@@ -2703,6 +2739,190 @@ describe('hn_search_content URL queries', () => {
 });
 
 // ---------------------------------------------------------------------------
+// #70 — a query Algolia finds no term in never runs as a filter-only search
+// ---------------------------------------------------------------------------
+
+describe('hn_search_content queries with no searchable term', () => {
+  /** What Algolia answers a query it finds no term in: the filters' own result, and an empty parsedQuery. */
+  const unfiltered = (overrides: Partial<AlgoliaResponse> = {}) =>
+    algoliaResponse({
+      hits: [storyHit],
+      nbHits: 1169,
+      nbPages: 390,
+      parsedQuery: '',
+      ...overrides,
+    });
+
+  const MESSAGE =
+    'query holds no searchable term: the search index ignores every character in it, so it would have answered as if no query had been sent.';
+  const SET_A_FILTER =
+    'set at least one filter instead: tags, author, storyId, minPoints, minComments, or a dateRange bound.';
+
+  it.each([
+    ['exclamation marks', { query: '!!!' }],
+    ['question marks, under a filter', { query: '???', tags: 'launch_hn' }],
+    ['a lone ampersand, newest first', { query: '&', sort: 'date' }],
+    ['a dash, under a filter, newest first', { query: '—', author: 'pg', sort: 'date' }],
+    ['two quote characters', { query: '""' }],
+    ['an excluded symbol', { query: '- !' }],
+    ['a title search', { query: '!!!', searchIn: ['title'] }],
+    ['a filtered URL search', { query: '???', searchIn: ['url'], tags: 'story', sort: 'date' }],
+  ])('rejects %s on both surfaces, after one search', async (_label, input) => {
+    mockSearch.mockResolvedValue(unfiltered());
+
+    const result = await callSearch(input);
+    const error = wireError(result);
+
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data?.reason).toBe('query_without_terms');
+    expect(error.message).toBe(MESSAGE);
+    expect(Object.keys(result.structuredContent as object)).toEqual(['error']);
+    expect(contentText(result)).toContain(MESSAGE);
+    expect(contentText(result)).toContain(error.data!.recovery!.hint!);
+    expect(contentText(result)).not.toMatch(/Test Story|criteria|1169/);
+    expect(mockSearch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['no filter', { query: '!!!' }, `or omit query and ${SET_A_FILTER}`],
+    [
+      'searchIn alone',
+      { query: '!!!', searchIn: ['title'] },
+      `or omit query and searchIn and ${SET_A_FILTER}`,
+    ],
+    [
+      'filters',
+      { query: '!!!', tags: 'story', minPoints: 0 },
+      'or omit query to search by the filters already set: tags, minPoints.',
+    ],
+    [
+      'searchIn and filters',
+      { query: '!!!', searchIn: ['url'], author: 'pg', dateRange: { start: '2024' } },
+      'or omit query and searchIn to search by the filters already set: author, dateRange.',
+    ],
+  ])('names the way out that works for a call with %s', async (_label, input, wayOut) => {
+    mockSearch.mockResolvedValue(unfiltered());
+
+    const error = wireError(await callSearch(input));
+
+    expect(error.data?.recovery?.hint).toBe(`Put at least one word or number in query, ${wayOut}`);
+  });
+
+  it.each([
+    { tags: 'story', minPoints: 0 },
+    { author: 'pg', dateRange: { start: '2024' } },
+  ])('runs the filter-only search the recovery names: %j', async (filters) => {
+    mockSearch.mockResolvedValue(algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1 }));
+
+    expect(structured(await callSearch(filters)).hits).toHaveLength(1);
+  });
+
+  it.each([
+    ['https://!!!', 'https://', '!!!'],
+    ['HTTP://www.???', 'HTTP://www.', '???'],
+    ['www.—', 'www.', '—'],
+  ])('names the prefix dropped from %j before searching', async (query, prefix, sent) => {
+    mockSearch.mockResolvedValue(unfiltered());
+
+    const error = wireError(await callSearch({ query }));
+
+    expect(mockSearch).toHaveBeenCalledWith(
+      expect.objectContaining({ query: sent }),
+      expect.anything(),
+    );
+    expect(error.data?.reason).toBe('query_without_terms');
+    expect(error.message).toBe(
+      `query holds no searchable term once its leading ${prefix} is dropped, as it is from any URL: the search index ignores every character left, so it would have answered as if no query had been sent.`,
+    );
+  });
+
+  it.each([
+    ['...', '". . ."'],
+    ['C++', '"c + +"'],
+    ['C#', '"c #"'],
+    ['+', '+'],
+    ['-rust', '-rust'],
+    ['"-rust"', 'rust'],
+    ['🚀', '🚀 rocket'],
+    ['中文', '"中 文"'],
+    ['Привет', 'Привет'],
+    ['rust', 'rust'],
+  ])('searches %j, which Algolia reads as %j', async (query, parsedQuery) => {
+    mockSearch.mockResolvedValue(unfiltered({ nbPages: 1, parsedQuery }));
+
+    const sc = structured(await callSearch({ query }));
+
+    expect(sc.query).toBe(query);
+    expect(sc.hits).toHaveLength(1);
+    expect(mockSearch).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves a response with no parsedQuery alone, past the 1,000-hit ceiling and before it', async () => {
+    mockSearch.mockResolvedValue(algoliaResponse({ page: 100 }));
+    const past = structured(await callSearch({ query: '!!!', page: 100, count: 20 }));
+    expect(past.notice).toBe(
+      'Page 100 is past the last page Algolia serves for this search (at most 1,000 hits per search), where totalHits and totalPages read 0. Pass count: 20, page: 0 to start over; if that also returns nothing, the search itself matches nothing.',
+    );
+
+    mockSearch.mockResolvedValue(algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1 }));
+    expect(structured(await callSearch({ query: '!!!' })).hits).toHaveLength(1);
+  });
+
+  it('leaves a filter-only search alone, whatever its parsedQuery', async () => {
+    mockSearch.mockResolvedValue(unfiltered());
+
+    expect(structured(await callSearch({ tags: 'launch_hn' })).totalHits).toBe(1169);
+  });
+
+  it('records no completed search and no enrichment for a rejected query', async () => {
+    mockSearch.mockResolvedValue(unfiltered());
+    const ctx = createMockContext();
+
+    await expect(
+      searchHn.handler(searchHn.input.parse({ query: '!!!', tags: 'launch_hn' }), ctx),
+    ).rejects.toMatchObject({ data: { reason: 'query_without_terms' } });
+
+    expect((ctx.log as MockContextLogger).calls).toEqual([]);
+    expect(getEnrichment(ctx)).toEqual({});
+  });
+
+  it('rejects through the real service on the one request it sends', async () => {
+    const { HnService } = await vi.importActual<typeof import('@/services/hn/hn-service.js')>(
+      '@/services/hn/hn-service.js',
+    );
+    vi.mocked(getHnService).mockReturnValue(new HnService(1));
+    const requests: URL[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL) => {
+        requests.push(new URL(url));
+        return Response.json(unfiltered());
+      }),
+    );
+
+    const result = await callSearch({ query: 'https://!!!', tags: 'launch_hn' });
+    vi.unstubAllGlobals();
+
+    expect(wireError(result).data?.reason).toBe('query_without_terms');
+    expect(requests.map((url) => Object.fromEntries(url.searchParams))).toEqual([
+      { query: '!!!', getRankingInfo: '1', hitsPerPage: '10', page: '0', tags: 'launch_hn' },
+    ]);
+  });
+
+  it('declares a recovery that fits a call with and without filters, and describes the rejection on query', () => {
+    const declared = searchHn.errors!.find((e) => e.reason === 'query_without_terms')!;
+
+    expect(declared).toMatchObject({ code: JsonRpcErrorCode.InvalidParams, severity: 'notice' });
+    expect(declared.recovery).toBe(
+      'Put at least one word or number in query. For a filter-only search, omit query and searchIn, with at least one filter set: tags, author, storyId, minPoints, minComments, or a dateRange bound.',
+    );
+    expect(inputProperty('query').description).toContain(
+      'a query with no searchable term, such as !!! or a lone &, is rejected',
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
 // #39 — author matches HN's exact casing
 // ---------------------------------------------------------------------------
 
@@ -2807,7 +3027,7 @@ describe('hn_search_content author casing', () => {
 
   it('describes the @ strip and the display-name rejection on author and criteria.author', () => {
     expect(inputProperty('author').description).toBe(
-      'Filter results to a specific author — useful for finding a user\'s posts on a topic. Matches the HN username exactly and is case-sensitive, so a re-cased name finds nothing. Trimmed, and one leading @ is dropped, so "@pg" searches pg; a name that still holds whitespace is rejected as a display name. Omit the field to search all authors rather than passing a blank string.',
+      'Filter results to a specific author — useful for finding a user\'s posts on a topic. Takes one username per call. Matches the HN username exactly and is case-sensitive, so a re-cased name finds nothing. Trimmed, and one leading @ is dropped, so "@pg" searches pg; a name that still holds whitespace is rejected as a display name, and one that holds a comma or a closing parenthesis is rejected because the search would read it as filter syntax. Omit the field to search all authors rather than passing a blank string.',
     );
     const criteria = z.toJSONSchema(searchHn.enrichment!.criteria!) as SchemaNode;
     expect(criteria.properties?.author?.description).toBe(
@@ -3102,14 +3322,14 @@ describe('hn_search_content applied criteria', () => {
 
   it('escapes author in content[] and keeps it raw in structuredContent', async () => {
     mockSearch.mockResolvedValue(algoliaResponse());
-    const author = 'mallory"**bold**`x`[a](https://evil.test)<b>';
+    const author = 'mallory"**bold**`x`[a](https://evil.test<b>';
 
     const result = await callSearch({ author });
     const text = contentText(result);
 
     expect(criteriaOf(result).author).toBe(author);
     expect(text).toContain(
-      '**criteria:** author: "mallory\\"\\*\\*bold\\*\\*\\`x\\`[a\\](https://evil.test)\\<b>" | sort: relevance',
+      '**criteria:** author: "mallory\\"\\*\\*bold\\*\\*\\`x\\`\\[a\\](https://evil.test\\<b>" | sort: relevance',
     );
   });
 
@@ -3304,12 +3524,111 @@ describe('hn_search_content hit types', () => {
     expect(text).toContain('### Poll option by GreekOphion\nid:3746728 | type:pollopt |');
   });
 
+  describe('records HN left without an author, title, or creation time', () => {
+    /** Algolia records captured live. The index holds about 26,900 like these, tagged `author_None`. */
+    const bareStory = {
+      _tags: ['story', 'author_None', 'story_9807987'],
+      objectID: '9807987',
+      story_id: 9807987,
+      updated_at: '2023-09-07T03:05:54Z',
+    };
+    const datedStory = {
+      _tags: ['story', 'author_None', 'story_7098500'],
+      created_at: '2014-01-21T21:23:07Z',
+      created_at_i: 1390339387,
+      objectID: '7098500',
+      story_id: 7098500,
+      updated_at: '2023-09-06T21:58:39Z',
+    };
+    const authorlessJob = {
+      _tags: ['job', 'author_None'],
+      created_at: '2025-06-19T17:00:39Z',
+      created_at_i: 1750352439,
+      objectID: '44320460',
+      updated_at: '2025-06-22T21:51:29Z',
+    };
+    const authorlessComment = {
+      _tags: ['comment', 'author_None', 'story_48631366'],
+      created_at: '2026-06-25T16:59:05Z',
+      created_at_i: 1782406745,
+      objectID: '48676236',
+      parent_id: 48668727,
+      story_id: 48631366,
+      story_title: "Dostoyevsky isn't difficult",
+      story_url: 'https://www.autodidacts.io/dostoyevsky-isnt-difficult/',
+      updated_at: '2026-06-25T17:00:52Z',
+    };
+
+    it.each([
+      [
+        'a story with neither author nor creation time',
+        bareStory,
+        { id: 9807987, type: 'story', storyId: 9807987, indexUpdatedAt: '2023-09-07T03:05:54Z' },
+        '### Story by unknown\nid:9807987 | type:story | unknown | indexed:2023-09-07T03:05:54Z',
+      ],
+      [
+        'a story with a creation time',
+        datedStory,
+        { id: 7098500, type: 'story', createdAt: '2014-01-21T21:23:07Z' },
+        '### Story by unknown\nid:7098500 | type:story | unknown | 2014-01-21T21:23:07Z | indexed:',
+      ],
+      [
+        'a job',
+        authorlessJob,
+        { id: 44320460, type: 'job', createdAt: '2025-06-19T17:00:39Z' },
+        '### Job by unknown\nid:44320460 | type:job | unknown | 2025-06-19T17:00:39Z | indexed:',
+      ],
+      [
+        'a comment',
+        authorlessComment,
+        { id: 48676236, type: 'comment', parentId: 48668727, storyId: 48631366 },
+        '### Comment on "Dostoyevsky isn\'t difficult" (story id:48631366)\nid:48676236 | type:comment | parent:48668727 | unknown | 2026-06-25T16:59:05Z | indexed:',
+      ],
+    ])('returns %s, and the hits around it', async (_label, record, fields, rendered) => {
+      const { hits, text } = await hitsOf([askHnHit, record, jobHit], { author: 'x' });
+
+      expect(hits.map((h) => h.id)).toEqual([3747180, fields.id, 49524704]);
+      expect(hits[1]).toMatchObject(fields);
+      expect(hits[1]).not.toHaveProperty('author');
+      expect(text).toContain(rendered);
+      expect(text).not.toContain('undefined');
+    });
+
+    it('leaves createdAt out of both surfaces when the record has none', async () => {
+      const { hits, text } = await hitsOf([bareStory]);
+
+      expect(hits[0]).not.toHaveProperty('createdAt');
+      expect(text).not.toMatch(/\| {2}\||\| $/m);
+    });
+
+    it('heads a titleless hit by its type and author, never as a comment', async () => {
+      const { text } = await hitsOf([
+        { ...askHnHit, title: null },
+        { ...pollHit, title: null },
+      ]);
+
+      expect(text).toContain('### Story by GreekOphion\nid:3747180 | type:story | GreekOphion |');
+      expect(text).toContain('### Poll by jv22222\nid:49986710 | type:poll | jv22222 |');
+      expect(text).not.toContain('Comment on');
+    });
+
+    it('heads an authorless poll option as by unknown', async () => {
+      const { author: _author, ...option } = pollOptionHit;
+      const { hits, text } = await hitsOf([option]);
+
+      expect(hits[0]).not.toHaveProperty('author');
+      expect(text).toContain(
+        '### Poll option by unknown\nid:3746728 | type:pollopt | unknown | 193 pts |',
+      );
+    });
+  });
+
   it('falls back to job_text for a job body, after comment_text and story_text', async () => {
     const { hits, text } = await hitsOf([jobHit], { query: 'Quill Fullstack', tags: 'job' });
 
     expect(vi.mocked(stripHtml)).toHaveBeenCalledWith(JOB_TEXT);
     expect(hits[0]!.text).toBe(JOB_TEXT);
-    expect(text).toContain(`\n> ${JOB_TEXT}`);
+    expect(text).toContain(`\n> \`\`\`\n> ${JOB_TEXT}\n> \`\`\``);
   });
 
   it('prefers comment_text, then story_text, over job_text', async () => {
@@ -3340,6 +3659,83 @@ describe('hn_search_content hit types', () => {
     expect(hits[0]!.text).toBeUndefined();
     expect(hits[0]!.type).toBe('job');
     expect(text).not.toContain('analytics');
+  });
+
+  describe.each(['full', 'compact'])('index update time under view "%s"', (view) => {
+    const UPDATED_AT = '2026-12-11T01:10:24Z';
+
+    it('carries updated_at unchanged as indexUpdatedAt, after createdAt, on every hit type', async () => {
+      const records = [askHnHit, taggedComment, pollHit, jobHit, pollOptionHit];
+      const { hits, text } = await hitsOf(
+        records.map((record) => ({ ...record, updated_at: UPDATED_AT })),
+        { author: 'x', view },
+      );
+
+      expect(hits.map((h) => [h.type, h.createdAt, h.indexUpdatedAt])).toEqual([
+        ['story', '2012-03-23T20:42:49Z', UPDATED_AT],
+        ['comment', '2024-01-02T00:00:00Z', UPDATED_AT],
+        ['poll', '2026-10-07T01:20:57Z', UPDATED_AT],
+        ['job', '2026-09-01T17:00:14Z', UPDATED_AT],
+        ['pollopt', '2012-03-23T19:19:37Z', UPDATED_AT],
+      ]);
+      expect(text.split('\n').filter((line) => line.startsWith('id:'))).toEqual([
+        'id:3747180 | type:story | GreekOphion | 2 pts | 0 comments | 2012-03-23T20:42:49Z | indexed:2026-12-11T01:10:24Z',
+        'id:456 | type:comment | bob | 5 pts | 2024-01-02T00:00:00Z | indexed:2026-12-11T01:10:24Z',
+        'id:49986710 | type:poll | jv22222 | 6 pts | 8 comments | 2026-10-07T01:20:57Z | indexed:2026-12-11T01:10:24Z',
+        'id:49524704 | type:job | R_R | 2026-09-01T17:00:14Z | indexed:2026-12-11T01:10:24Z',
+        'id:3746728 | type:pollopt | GreekOphion | 193 pts | 2012-03-23T19:19:37Z | indexed:2026-12-11T01:10:24Z',
+      ]);
+    });
+
+    it.each([
+      ['no updated_at', {}],
+      ['a null updated_at', { updated_at: null }],
+      ['an empty updated_at', { updated_at: '' }],
+    ])('leaves the key and the label out for a record with %s', async (_label, fields) => {
+      const { hits, text } = await hitsOf(
+        [
+          { ...askHnHit, ...fields },
+          { ...pollHit, updated_at: UPDATED_AT },
+        ],
+        { tags: 'story', view },
+      );
+
+      expect(hits[0]).not.toHaveProperty('indexUpdatedAt');
+      expect(hits[1]!.indexUpdatedAt).toBe(UPDATED_AT);
+      expect(text).toContain(
+        'id:3747180 | type:story | GreekOphion | 2 pts | 0 comments | 2012-03-23T20:42:49Z\n',
+      );
+      expect(text.match(/indexed:/g)).toHaveLength(1);
+    });
+  });
+
+  it('keeps the order Algolia returned, whatever the index update times', async () => {
+    const { hits } = await hitsOf([
+      { ...askHnHit, updated_at: '2023-09-06T00:00:00Z' },
+      { ...pollHit, updated_at: '2026-12-15T00:00:00Z' },
+      { ...jobHit, updated_at: '2024-09-20T00:00:00Z' },
+    ]);
+
+    expect(hits.map((h) => h.id)).toEqual([3747180, 49986710, 49524704]);
+  });
+
+  it('describes indexUpdatedAt as the index write time, with where to read current values, and lists it on view', () => {
+    const output = z.toJSONSchema(searchHn.output) as unknown as {
+      properties: {
+        hits: { items: { properties: Record<string, SchemaNode>; required: string[] } };
+      };
+    };
+    const { properties, required } = output.properties.hits.items;
+    const description = properties.indexUpdatedAt?.description;
+
+    expect(required).not.toContain('indexUpdatedAt');
+    expect(description).toMatch(/last wrote this hit's record/);
+    expect(description).toMatch(/not when the author edited/);
+    expect(description).toMatch(/does not mean points or numComments are out of date/);
+    expect(description).toMatch(/hn_get_thread with this id and depth 0/);
+    expect(inputProperty('view').description).toContain(
+      '(id, type, title, url, domain, author, points, numComments, createdAt, indexUpdatedAt, storyTitle, storyId, parentId, storyUrl, title highlight, matchedWords)',
+    );
   });
 
   it('declares type as an optional enum of the five item types, and describes job bodies as not searched', () => {
@@ -3425,7 +3821,7 @@ describe('hn_search_content comment parentId and storyUrl', () => {
     expect(hits[0]).toMatchObject({ id: 50349000, parentId: 50338728, storyId: 50338728 });
     expect(hits[0]).not.toHaveProperty('storyUrl');
     expect(text).toContain(
-      'id:50349000 | type:comment | parent:50338728 | bob | 5 pts | 2024-01-02T00:00:00Z\n> This is a comment',
+      'id:50349000 | type:comment | parent:50338728 | bob | 5 pts | 2024-01-02T00:00:00Z\n> ```\n> This is a comment',
     );
   });
 
@@ -3444,7 +3840,7 @@ describe('hn_search_content comment parentId and storyUrl', () => {
 
     expect(hits[0]!.storyUrl).toBe('https://example.com/post');
     expect(text).toContain(
-      'parent:50349000 | bob | 5 pts | 2024-01-02T00:00:00Z\nhttps://example.com/post\n> This is a comment',
+      'parent:50349000 | bob | 5 pts | 2024-01-02T00:00:00Z\n[story link](<https://example.com/post>)\n> ```\n> This is a comment',
     );
   });
 
@@ -3623,15 +4019,146 @@ describe('hn_search_content count up to 1,000', () => {
     );
   });
 
-  it('rejects count above the 1,000 ceiling before any upstream call', async () => {
-    const result = await callSearch({ query: 'rust', count: 1001 });
+  it.each([1001, Number.MAX_SAFE_INTEGER])(
+    'serves count: %i exactly as 1000, adding only the over-cap sentence after the page state',
+    async (count) => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({
+          hits: pageOf(1000),
+          nbHits: 2500,
+          nbPages: 1,
+          page: 0,
+          hitsPerPage: 1000,
+        }),
+      );
+
+      const atCap = await callSearch({ query: 'rust', count: 1000 });
+      const overCap = await callSearch({ query: 'rust', count });
+      const { notice: atNotice, ...atRest } = structured(atCap);
+      const { notice: overNotice, ...overRest } = structured(overCap);
+
+      expect(mockSearch.mock.calls[1]![0]).toEqual(mockSearch.mock.calls[0]![0]);
+      expect(overRest).toEqual(atRest);
+      expect(overRest.criteria).toMatchObject({ count: 1000 });
+      expect(overNotice).toBe(
+        `Page 0 is the last page Algolia serves: a search returns at most 1,000 of its matches, and this one matches 2500. Split it into narrower dateRange windows to reach the rest. count ${count} is above the per-call cap of 1000, so this call served count: 1000.`,
+      );
+      expect(contentText(overCap)).toBe(
+        contentText(atCap).replace(atNotice as string, overNotice as string),
+      );
+    },
+  );
+
+  it('says only what it served when an over-cap count holds every hit', async () => {
+    mockSearch.mockResolvedValue(
+      algoliaResponse({ hits: pageOf(30), nbHits: 30, nbPages: 1, page: 0, hitsPerPage: 1000 }),
+    );
+
+    const result = await callSearch({ query: 'rust', count: 5000 });
+    const sc = structured(result);
+
+    expect(sc.hits).toHaveLength(30);
+    expect(sc).not.toHaveProperty('truncated');
+    expect(sc).not.toHaveProperty('cap');
+    expect(sc.notice).toBe(
+      'count 5000 is above the per-call cap of 1000, so this call served count: 1000.',
+    );
+    expect(contentText(result)).toContain(sc.notice as string);
+  });
+
+  it('pages an over-cap count in pages of 1,000, so page 1 is past the ceiling', async () => {
+    mockSearch.mockResolvedValue(
+      algoliaResponse({ hits: [], nbHits: 0, nbPages: 0, page: 1, hitsPerPage: 1000 }),
+    );
+
+    const result = await callSearch({ query: 'rust', count: 5000, page: 1 });
+    const sc = structured(result);
+
+    expect(sentParams()).toMatchObject({ count: 1000, page: 1 });
+    expect(sc.notice).toBe(
+      'Page 1 is past the last page Algolia serves for this search (at most 1,000 hits per search), where totalHits and totalPages read 0. Pass count: 1000, page: 0 to start over; if that also returns nothing, the search itself matches nothing. count 5000 is above the per-call cap of 1000, so this call served count: 1000.',
+    );
+    expect(contentText(result)).toContain(sc.notice as string);
+  });
+
+  it('follows the zero-match notice and the other input notes with the over-cap sentence', async () => {
+    mockSearch.mockResolvedValue(algoliaResponse({ hitsPerPage: 1000 }));
+
+    const sc = structured(await callSearch({ query: 'rust', author: 'PG', count: 1001 }));
+
+    expect(sc.hits).toEqual([]);
+    expect(sc.notice).toBe(
+      "Try broader keywords, or relax these filters: author. author must match the username's exact HN casing; hn_get_user answers user_not_found for a mis-cased name. count 1001 is above the per-call cap of 1000, so this call served count: 1000.",
+    );
+  });
+
+  it('logs a clamped count, and none for a count at the cap', async () => {
+    mockSearch.mockResolvedValue(algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1 }));
+    const clamps = async (count: number) => {
+      const ctx = createMockContext();
+      await searchHn.handler(searchHn.input.parse({ query: 'rust', count }), ctx);
+      return (ctx.log as MockContextLogger).calls.filter((c) => c.msg.includes('per-call cap'));
+    };
+
+    expect(await clamps(1000)).toEqual([]);
+    expect(await clamps(1001)).toEqual([
+      {
+        level: 'info',
+        msg: 'Served a size input at its per-call cap',
+        data: { tool: 'hn_search_content', param: 'count', requested: 1001, cap: 1000 },
+      },
+    ]);
+  });
+
+  it('advertises and enforces 1,000 under HN_CLAMP_LIMITS=false, serving 1,000 with no sentence', async () => {
+    await parseStrictLimits();
+    const { searchHn: strict } = await import(
+      '@/mcp-server/tools/definitions/search-content.tool.js'
+    );
+    const service = await import('@/services/hn/hn-service.js');
+    vi.mocked(service.getHnService).mockReturnValue({ search: mockSearch } as never);
+
+    const schema = z.toJSONSchema(strict.input) as { properties: Record<string, unknown> };
+    expect(schema.properties.count).toEqual({
+      type: 'integer',
+      minimum: 1,
+      maximum: 1000,
+      default: 10,
+      description:
+        'Number of results to return per page (1–1000). Algolia serves at most 1,000 hits per search, so count: 1000 on page 0 returns the entire reachable result set in one call. Pair large counts with view "compact" to keep payloads small.',
+    });
+
+    const rejected = await runToolContract(strict, { query: 'rust', count: 1001 });
+    expect(wireError(rejected).data).toMatchObject({
+      reason: 'invalid_arguments',
+      issues: [{ path: ['count'], code: 'too_big', maximum: 1000 }],
+    });
+    expect(contentText(rejected)).toContain('count: Too big: expected number to be <=1000');
+    expect(mockSearch).not.toHaveBeenCalled();
+
+    mockSearch.mockResolvedValue(
+      algoliaResponse({ hits: pageOf(3), nbHits: 3, nbPages: 1, page: 0, hitsPerPage: 1000 }),
+    );
+    const served = structured(await runToolContract(strict, { query: 'rust', count: 1000 }));
+    expect(served.hits).toHaveLength(3);
+    expect(served).not.toHaveProperty('notice');
+  });
+
+  it.each([
+    [0, 'Too small: expected number to be >=1'],
+    [-1, 'Too small: expected number to be >=1'],
+    [1.5, 'Invalid input: expected int, received number'],
+    [1e20, 'Too big: expected int to be <=9007199254740991'],
+  ])('rejects count: %s before any upstream call', async (count, message) => {
+    const result = await callSearch({ query: 'rust', count });
     const error = wireError(result);
 
     expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
     expect(error.data).toMatchObject({
       reason: 'invalid_arguments',
-      issues: [{ path: ['count'], code: 'too_big', maximum: 1000 }],
+      issues: { 0: { path: ['count'], message } },
     });
+    expect(contentText(result)).toContain(`count: ${message}`);
     expect(mockSearch).not.toHaveBeenCalled();
   });
 
@@ -3639,11 +4166,19 @@ describe('hn_search_content count up to 1,000', () => {
     expect(searchHn.errors!.map((e) => e.reason)).not.toContain('count_page_unaligned');
   });
 
-  it('advertises the 1,000 ceiling and describes 1–1000 without a 50-hit cap', () => {
-    const count = inputProperty('count') as SchemaNode & { maximum?: number };
-    expect(count.maximum).toBe(1000);
-    expect(count.description).toBe(
-      'Number of results to return per page (1–1000). Algolia serves at most 1,000 hits per search, so count: 1000 on page 0 returns the entire reachable result set in one call. Pair large counts with view "compact" to keep payloads small.',
+  it('advertises no maximum and describes 1–1000 with a larger value served at 1000', () => {
+    expect(inputProperty('count')).toEqual({
+      type: 'integer',
+      minimum: 1,
+      default: 10,
+      description:
+        'Number of results to return per page (1–1000). A larger value is served at 1000. Algolia serves at most 1,000 hits per search, so count: 1000 on page 0 returns the entire reachable result set in one call. Pair large counts with view "compact" to keep payloads small.',
+    });
+  });
+
+  it('describes notice as covering a count served at its per-call cap', () => {
+    expect(searchHn.enrichment!.notice!.description).toMatch(
+      /Notes on the inputs follow it, a count served at its per-call cap among them\./,
     );
   });
 });
@@ -3655,6 +4190,7 @@ describe('hn_search_content count up to 1,000', () => {
 describe('hn_search_content pages of long bodies', () => {
   /** The link of story 123, which every matched comment below belongs to. */
   const LISP_STORY_URL = 'https://example.com/lisp';
+  const LISP_STORY_LINK = '[story link](<https://example.com/lisp>)';
 
   /** A body of `n` UTF-16 units that matches `lisp` once, at its start. */
   const lispBody = (n: number) => `lisp ${'macro '.repeat(Math.ceil(n / 6))}`.slice(0, n);
@@ -3775,19 +4311,19 @@ describe('hn_search_content pages of long bodies', () => {
           '',
           '### Comment on "Test Story" (story id:123)',
           'id:11 | type:comment | parent:123 | bob | 5 pts | 2024-01-02T00:00:00Z',
-          LISP_STORY_URL,
+          LISP_STORY_LINK,
           '',
           '> match — terms: lisp',
           '',
           '### Lisp in Small Pieces (example.com)',
           'id:900 | type:story | alice | 100 pts | 50 comments | 2024-01-01T00:00:00Z',
-          'https://example.com',
+          '[link](<https://example.com>)',
           '',
           '> match — title: <em>Lisp</em> in Small Pieces | terms: lisp',
           '',
           '### Comment on "Test Story" (story id:123)',
           'id:12 | type:comment | parent:123 | bob | 5 pts | 2024-01-02T00:00:00Z',
-          LISP_STORY_URL,
+          LISP_STORY_LINK,
           '',
           '> match — terms: lisp',
         ].join('\n'),
@@ -3899,23 +4435,33 @@ describe('hn_search_content pages of long bodies', () => {
           '',
           '### Comment on "Test Story" (story id:123)',
           'id:11 | type:comment | parent:123 | bob | 5 pts | 2024-01-02T00:00:00Z',
-          LISP_STORY_URL,
+          LISP_STORY_LINK,
+          '> ```',
           `> ${A}`,
+          '> ```',
           '',
-          `> match — terms: lisp | body: ${highlightedA}`,
+          '> match — terms: lisp | body:',
+          '> ```',
+          `> ${highlightedA}`,
+          '> ```',
           '',
           '### Lisp in Small Pieces (example.com)',
           'id:900 | type:story | alice | 100 pts | 50 comments | 2024-01-01T00:00:00Z',
-          'https://example.com',
+          '[link](<https://example.com>)',
           '',
           '> match — title: <em>Lisp</em> in Small Pieces | terms: lisp',
           '',
           '### Comment on "Test Story" (story id:123)',
           'id:12 | type:comment | parent:123 | bob | 5 pts | 2024-01-02T00:00:00Z',
-          LISP_STORY_URL,
+          LISP_STORY_LINK,
+          '> ```',
           `> ${C}`,
+          '> ```',
           '',
-          `> match — terms: lisp | body: ${highlightedC}`,
+          '> match — terms: lisp | body:',
+          '> ```',
+          `> ${highlightedC}`,
+          '> ```',
         ].join('\n'),
       },
       {
@@ -3970,7 +4516,7 @@ describe('hn_search_content pages of long bodies', () => {
       }),
     );
     expect(contentText(result)).toContain(
-      `\n${LISP_STORY_URL}\n> ${huge}\n\n> match — terms: lisp | body: ${highlighted}\n`,
+      `\n${LISP_STORY_LINK}\n> \`\`\`\n> ${huge}\n> \`\`\`\n\n> match — terms: lisp | body:\n> \`\`\`\n> ${highlighted}\n> \`\`\`\n`,
     );
   });
 
@@ -4019,6 +4565,7 @@ describe('hn_search_content pages of long bodies', () => {
       'points',
       'numComments',
       'createdAt',
+      'indexUpdatedAt',
       'storyTitle',
       'storyId',
       'parentId',
@@ -4102,26 +4649,72 @@ describe('hn_search_content highlight absence', () => {
 });
 
 // ---------------------------------------------------------------------------
-// #63 — regression: hn_search_content author keeps accepting Firebase-forbidden chars
+// #63, #71 — author accepts every character Algolia matches to no one, the
+// Firebase-forbidden ones included, and rejects the two it reads as filter syntax
 // ---------------------------------------------------------------------------
 
 describe('hn_search_content author non-Firebase charset regression', () => {
-  it.each(['a.b', 'a#b', 'a/b'])(
-    'accepts author %j without local rejection and returns zero hits cleanly',
-    async (author) => {
-      mockSearch.mockResolvedValue(algoliaResponse({ hits: [], nbHits: 0, nbPages: 0 }));
+  it.each([
+    'a.b',
+    'a#b',
+    'a/b',
+    'pg(',
+    '(pg',
+    '"pg"',
+    "pg'",
+    'pg|x',
+    'pg:x',
+    'pg;story',
+    'pg%2Cstory',
+    'pg，story',
+    'pg）',
+    'pg\u0000',
+  ])('accepts author %j without local rejection and returns zero hits cleanly', async (author) => {
+    mockSearch.mockResolvedValue(algoliaResponse({ hits: [], nbHits: 0, nbPages: 0 }));
 
-      const result = await callSearch({ author });
-      const sc = structured(result);
+    const result = await callSearch({ author });
+    const sc = structured(result);
 
-      expect(mockSearch).toHaveBeenCalledTimes(1);
-      expect(mockSearch).toHaveBeenCalledWith(
-        expect.objectContaining({ author }),
-        expect.anything(),
-      );
-      expect(sc.hits).toEqual([]);
-      expect(sc.criteria).toMatchObject({ author });
-      expect(contentText(result)).toContain('No results.');
+    expect(mockSearch).toHaveBeenCalledTimes(1);
+    expect(mockSearch).toHaveBeenCalledWith(expect.objectContaining({ author }), expect.anything());
+    expect(sc.hits).toEqual([]);
+    expect(sc.criteria).toMatchObject({ author });
+    expect(contentText(result)).toContain('No results.');
+  });
+
+  const COMMA =
+    'author: contains "," — author takes one account name, from a by or author field. Make one call per account, and use tags to filter by type.';
+  const PARENTHESIS =
+    'author: contains ")" — author takes one account name, from a by or author field.';
+  const WHITESPACE =
+    'author: contains whitespace — HN usernames have none; pass the account name from a by or author field, not a display name.';
+
+  it.each([
+    ['a name and a type', 'pg,story', [COMMA]],
+    ['a name and an excluded type', 'pg,-story', [COMMA]],
+    ['two names', 'dang,pg', [COMMA]],
+    ['a trailing comma', 'pg,', [COMMA]],
+    ['a leading comma', ',pg', [COMMA]],
+    ['a comma after the @ strip', ' @pg, ', [COMMA]],
+    ['a trailing parenthesis', 'pg)', [PARENTHESIS]],
+    ['a parenthesis inside', 'p)g', [PARENTHESIS]],
+    ['both characters', 'dang,pg)', [COMMA, PARENTHESIS]],
+    ['two names and a space', 'pg, dang', [WHITESPACE, COMMA]],
+  ])(
+    'rejects %s (%j) on both surfaces, before any upstream call',
+    async (_label, author, messages) => {
+      const result = await callSearch({ author, query: 'rust' });
+      const error = wireError(result);
+      const issues = error.data!.issues as { message: string }[];
+
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data?.reason).toBe('invalid_arguments');
+      expect(issues.map((issue) => `author: ${issue.message}`)).toEqual(messages);
+      for (const message of messages) {
+        expect(error.data?.recovery?.hint).toContain(message);
+        expect(contentText(result)).toContain(message);
+      }
+      expect(mockSearch).not.toHaveBeenCalled();
     },
   );
 });
@@ -4442,7 +5035,7 @@ describe('hn_search_content inputAliases', () => {
 
   it.each([
     ['content_type', { query: 'rust', content_type: 'stories' }, 'Validated content_type as tags.'],
-    ['limit', { query: 'rust', limit: 1001 }, 'Validated limit as count.'],
+    ['limit', { query: 'rust', limit: 0 }, 'Validated limit as count.'],
   ])(
     'rejects an invalid value under %s with target schema error and alias note',
     async (_alias, input, aliasNote) => {
@@ -4454,6 +5047,21 @@ describe('hn_search_content inputAliases', () => {
       expect(error.data?.recovery?.hint).toContain(aliasNote);
       expect(contentText(result)).toContain(aliasNote);
       expect(mockSearch).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['limit', 'hitsPerPage', 'numResults'])(
+    'serves an over-cap %s at the cap, naming count as the parameter',
+    async (alias) => {
+      mockSearch.mockResolvedValue(algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1 }));
+
+      const sc = structured(await callSearch({ query: 'rust', [alias]: 1001 }));
+
+      expect(sentParams()).toMatchObject({ count: 1000 });
+      expect(sc.criteria).toMatchObject({ count: 1000 });
+      expect(sc.notice).toBe(
+        'count 1001 is above the per-call cap of 1000, so this call served count: 1000.',
+      );
     },
   );
 

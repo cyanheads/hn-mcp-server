@@ -5,8 +5,9 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { escapeInline, quoteBody } from '@/mcp-server/tools/markdown-escape.js';
-import { servedAtCap } from '@/mcp-server/tools/served-at-cap.js';
+import { clampSize, sizeInput } from '@/mcp-server/tools/size-input.js';
 import {
   CALL_BUDGET_MS,
   decodeHtmlEntities,
@@ -14,16 +15,14 @@ import {
   getHnService,
   normalizeUrl,
   omittedSentence,
+  rateLimitSentence,
   settlePage,
   stripHtml,
   timeBudgetCutSentence,
 } from '@/services/hn/hn-service.js';
 
-/** Most stories one call serves; a larger `count` is served at this cap. */
+/** Most stories one call serves, each its own HN API request inside the call's time budget. */
 const COUNT_CAP = 100;
-
-/** Largest `count` accepted; anything above it is rejected. */
-const COUNT_CEILING = 1000;
 
 export const getStories = tool('hn_get_stories', {
   description:
@@ -74,8 +73,7 @@ export const getStories = tool('hn_get_stories', {
       reason: 'upstream_no_response',
       code: JsonRpcErrorCode.Timeout,
       when: `Every item on the page failed, none with HTTP 429, and no answer from the HN API was the most common failure — timed out after retries, could not connect, or ran past this call's ${CALL_BUDGET_MS / 1000}-second time budget.`,
-      recovery:
-        'Retry the same call after a short delay; when the time budget cut any of the items, pass a smaller count so fewer items share it.',
+      recovery: `Retry the same call after a short delay; when the time budget cut any of the items, pass a smaller count (a call fetches at most ${COUNT_CAP}) so fewer items share it.`,
       retryable: true,
       thrownBy: 'service',
     },
@@ -95,15 +93,13 @@ export const getStories = tool('hn_get_stories', {
       .describe(
         'Which HN feed to fetch. "top" includes jobs. "ask" and "show" are Ask HN / Show HN posts.',
       ),
-    count: z
-      .number()
-      .int()
-      .min(1)
-      .max(COUNT_CEILING)
-      .default(30)
-      .describe(
-        `Number of stories to return, at most ${COUNT_CAP} per call. A larger value is served at ${COUNT_CAP}, and the notice names the offset for the next page. Larger counts take longer.`,
-      ),
+    count: sizeInput({
+      cap: COUNT_CAP,
+      min: 1,
+      default: 30,
+      describe: (clamping) =>
+        `Number of stories to return, at most ${COUNT_CAP} per call.${clamping ? ` A larger value is served at ${COUNT_CAP}, and the notice names the offset for the next page.` : ''} Larger counts take longer.`,
+    }),
     offset: z
       .number()
       .int()
@@ -202,7 +198,7 @@ export const getStories = tool('hn_get_stories', {
       .string()
       .optional()
       .describe(
-        `Agent guidance: the offset to pass for the next page while more stories remain; how many items on this page were omitted, by kind (deleted, dead, missing); the IDs that failed to load and how to retry them (naming the call's ${CALL_BUDGET_MS / 1000}-second time budget when it cut them); why a page came back empty (an empty feed, or offset past its end); and when count was served at its per-call cap. Absent on the last page of a non-empty result when nothing on it was omitted or failed.`,
+        `Agent guidance: the offset to pass for the next page while more stories remain; how many items on this page were omitted, by kind (deleted, dead, missing); the IDs that failed to load and how to retry them (naming the call's ${CALL_BUDGET_MS / 1000}-second time budget when it cut them, and how long to wait first when the HN API rate-limited any); why a page came back empty (an empty feed, or offset past its end); and when count was served at its per-call cap. Absent on the last page of a non-empty result when nothing on it was omitted or failed and count was not above the cap.`,
       ),
   },
   enrichmentTrailer: {
@@ -214,7 +210,12 @@ export const getStories = tool('hn_get_stories', {
     /** One budget for the feed and every item fetch after it. */
     const deadline = Date.now() + CALL_BUDGET_MS;
     const feedIds = await hn.fetchFeed(input.feed, ctx, deadline);
-    const count = Math.min(input.count, COUNT_CAP);
+    const { served: count, sentence: overCap } = clampSize(ctx, {
+      tool: 'hn_get_stories',
+      param: 'count',
+      requested: input.count,
+      cap: COUNT_CAP,
+    });
     const sliced = feedIds.slice(input.offset, input.offset + count);
     const slots = await hn.fetchItems(sliced, ctx, deadline);
     const { live, failedIds, omitted } = settlePage(slots);
@@ -256,7 +257,7 @@ export const getStories = tool('hn_get_stories', {
 
     const failureMessage =
       failedIds.length > 0
-        ? `Could not fetch ${failedIds.length} of ${sliced.length} items on this page (id${failedIds.length === 1 ? '' : 's'} ${failedIds.join(', ')}).${timeBudgetCutSentence(slots)} Retry with offset: ${input.offset}, or pass an id as itemId to hn_get_thread to fetch that story alone.`
+        ? `Could not fetch ${failedIds.length} of ${sliced.length} items on this page (id${failedIds.length === 1 ? '' : 's'} ${failedIds.join(', ')}).${timeBudgetCutSentence(slots)}${rateLimitSentence(slots)} Retry with offset: ${input.offset}, or pass an id as itemId to hn_get_thread to fetch that story alone.`
         : undefined;
     /** A page with nothing live and nothing failed: every slot on it was omitted, which the next sentence counts. */
     const emptyPage =
@@ -266,12 +267,11 @@ export const getStories = tool('hn_get_stories', {
     const omittedMessage = omittedSentence(omitted, sliced.length, 'item', 'on this page');
 
     if (hasMore) {
-      const raiseCount = input.count < COUNT_CAP ? `, or raise count (max ${COUNT_CAP})` : '';
+      const raiseCount = count < COUNT_CAP ? `, or raise count (max ${COUNT_CAP})` : '';
       const nextPage = `Pass offset: ${nextOffset} for the next page${raiseCount}.`;
       const pageStatus =
         emptyPage ??
         `Showing items ${input.offset + 1}–${nextOffset} of ${total} in the ${input.feed} feed.`;
-      const overCap = input.count > COUNT_CAP ? servedAtCap('count', input.count, COUNT_CAP) : '';
       ctx.enrich.truncated({
         shown: stories.length,
         cap: count,
@@ -279,15 +279,17 @@ export const getStories = tool('hn_get_stories', {
           .filter(Boolean)
           .join(' '),
       });
-    } else if (total === 0) {
-      ctx.enrich.notice(`${input.feed} feed is empty.`);
-    } else if (input.offset >= total) {
-      ctx.enrich.notice(
-        `Offset ${input.offset} is past the end of the ${input.feed} feed (${total} item${total === 1 ? '' : 's'}). Reset offset below ${total}.`,
-      );
     } else {
-      /** The final page: a drop or a failure is not a pagination gap, so nothing here names a next offset. */
-      const notice = [emptyPage, omittedMessage, failureMessage].filter(Boolean).join(' ');
+      /** Nothing follows this page, and a drop or a failure is not a pagination gap, so nothing here names a next offset. */
+      const pageStatus =
+        total === 0
+          ? `${input.feed} feed is empty.`
+          : input.offset >= total
+            ? `Offset ${input.offset} is past the end of the ${input.feed} feed (${total} item${total === 1 ? '' : 's'}). Reset offset below ${total}.`
+            : emptyPage;
+      const notice = [pageStatus, omittedMessage, overCap, failureMessage]
+        .filter(Boolean)
+        .join(' ');
       if (notice) ctx.enrich.notice(notice);
     }
 
@@ -311,16 +313,16 @@ export const getStories = tool('hn_get_stories', {
         `id:${s.id}`,
         s.type,
         s.score != null ? `${s.score} pts` : null,
-        s.by ? `by ${s.by}` : null,
+        s.by ? `by ${escapeInline(s.by)}` : null,
         s.descendants != null ? `${s.descendants} comments` : null,
         date,
       ]
         .filter(Boolean)
         .join(' | ');
-      const url = s.url ? `\n${s.url}` : '';
+      const url = s.url ? `\n${markdownLink('link', s.url)}` : '';
       const text = s.text ? `\n${quoteBody(s.text)}` : '';
       const title = s.title ? escapeInline(s.title) : `[${s.type}]`;
-      const domain = s.domain ? ` (${s.domain})` : '';
+      const domain = s.domain ? ` (${escapeInline(s.domain)})` : '';
       return `[${s.rank}] ${title}${domain}\n${meta}${url}${text}`;
     });
 

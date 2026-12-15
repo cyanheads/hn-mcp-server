@@ -13,7 +13,7 @@ import {
   serviceUnavailable,
   timeout,
 } from '@cyanheads/mcp-ts-core/errors';
-import { fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import { escapeMarkdownInline, fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
 
 import { getServerConfig } from '@/config/server-config.js';
 import type { AlgoliaResponse, HnFeedType, HnItem, HnUser } from './types.js';
@@ -92,6 +92,9 @@ const LINK_CLOSE = /<\/a>/gi;
 
 /** A trailing entity a truncation cut short, such as the `&#3` left of `&#38;`. */
 const PARTIAL_ENTITY = /&#?[0-9A-Za-z]*$/;
+
+/** Everything up to the last line break before the first character that is not whitespace. */
+const LEADING_BLANK_LINES = /^\s*[\r\n]/;
 
 /**
  * Replace each `open … close` span, leftmost opener first and the nearest closer
@@ -178,7 +181,15 @@ function renderLink(rawHref: string, rawText: string): string {
   return rendered.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 }
 
-/** The strip both public entry points share; `keepEm` carries Algolia's highlight markers through. */
+/**
+ * The strip both public entry points share; `keepEm` carries Algolia's highlight
+ * markers through.
+ *
+ * The prose is trimmed while the code blocks are masked, so the trim never
+ * reaches the indentation of a block that opens the body. Once the blocks are
+ * back, only whole blank lines are dropped from the start. HN ends each block
+ * with a line break, so whitespace at the end goes whatever it belongs to.
+ */
 function toPlainText(html: string, keepEm: boolean): string {
   if (!html) return '';
 
@@ -187,7 +198,7 @@ function toPlainText(html: string, keepEm: boolean): string {
 
   const codeBlocks: string[] = [];
   text = replaceSpans(text, CODE_OPEN, CODE_CLOSE, (_opener, code) => {
-    codeBlocks.push(code);
+    codeBlocks.push(decodeHtmlEntities(code));
     return `${MASK_OPEN}CODE_${codeBlocks.length - 1}${MASK_CLOSE}`;
   });
 
@@ -197,9 +208,9 @@ function toPlainText(html: string, keepEm: boolean): string {
       renderLink(opener[1] ?? '', inner),
     ),
   );
-  text = stripTags(text);
+  text = decodeHtmlEntities(stripTags(text)).trim();
   text = text.replace(CODE_MASK, (_, i: string) => codeBlocks[Number(i)] ?? '');
-  text = decodeHtmlEntities(text).trim();
+  text = text.replace(LEADING_BLANK_LINES, '').trimEnd();
 
   return keepEm ? text.replaceAll(EM_OPEN, '<em>').replaceAll(EM_CLOSE, '</em>') : text;
 }
@@ -384,10 +395,10 @@ export function describeOmitted(
 }
 
 /**
- * The sentence a paged tool adds when a page dropped items:
+ * The sentence a notice adds when a batch dropped items:
  * `{total} of the {slotCount} {unit}(s) {place} {is|are} omitted: {kinds}.`
- * Undefined when nothing was omitted. `unit` is singular; `place` names the
- * window (`on this page`).
+ * Undefined when nothing was omitted. `unit` is singular; `place` names what
+ * the batch covers (`on this page`, `in this poll`).
  */
 export function omittedSentence(
   omitted: OmittedCounts,
@@ -491,6 +502,33 @@ export function timeBudgetCutSentence(slots: readonly ItemSlot[]): string {
   if (cut === 0) return '';
   const which = cut < failed.length ? `${cut} of them` : failed.length === 1 ? 'it' : 'they';
   return ` This call's ${CALL_BUDGET_MS / 1000}-second time budget ran out before ${which} loaded.`;
+}
+
+/**
+ * A 429's `Retry-After`, worded for a notice. A notice is authored Markdown and
+ * the header is upstream text, so an HTTP-date (or anything else) is escaped.
+ */
+export function waitFor(rateLimit: McpError | undefined): string {
+  const retryAfter = rateLimit?.data?.retryAfter;
+  if (typeof retryAfter !== 'string') return 'several seconds';
+  return /^\d+$/.test(retryAfter)
+    ? `${retryAfter} seconds`
+    : `until ${escapeMarkdownInline(retryAfter)}`;
+}
+
+/**
+ * The sentence, leading space included, a failure notice adds before it suggests
+ * a retry when a 429 failed some of the `slots`; empty when none did. It names
+ * the first throttled slot's wait, as {@link pageFailure} does for a page with
+ * nothing to return.
+ */
+export function rateLimitSentence(slots: readonly ItemSlot[]): string {
+  const rateLimit = slots
+    .map((slot) => (slot.kind === 'failed' ? slot.error : undefined))
+    .find(isRateLimited);
+  return rateLimit
+    ? ` The HN API is rate-limiting this server: wait ${waitFor(rateLimit)} before retrying.`
+    : '';
 }
 
 /** Detect HTML error bodies returned by upstream APIs under rate limiting or maintenance. */
@@ -803,6 +841,10 @@ export class HnService {
    * comma-joined, which Algolia ANDs. Both date bounds are exclusive. When
    * `restrictSearchableAttributes` is non-empty, it is comma-joined onto
    * Algolia's `restrictSearchableAttributes` param.
+   *
+   * A query is sent with `getRankingInfo=1`, without which Algolia leaves
+   * `parsedQuery` out. A caller checks it for `""`: Algolia found no term in the
+   * query, and the response is the filters' own result.
    */
   search(
     params: {
@@ -823,7 +865,10 @@ export class HnService {
     const endpoint = params.sort === 'date' ? 'search_by_date' : 'search';
     const url = new URL(`${ALGOLIA_API}/${endpoint}`);
 
-    if (params.query != null) url.searchParams.set('query', params.query);
+    if (params.query != null) {
+      url.searchParams.set('query', params.query);
+      url.searchParams.set('getRankingInfo', '1');
+    }
     if (params.restrictSearchableAttributes?.length) {
       url.searchParams.set(
         'restrictSearchableAttributes',

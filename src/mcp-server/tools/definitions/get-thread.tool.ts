@@ -6,9 +6,19 @@
 
 import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, type McpError } from '@cyanheads/mcp-ts-core/errors';
-import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
-import { escapeInline, escapeQuoted, quoteBody } from '@/mcp-server/tools/markdown-escape.js';
-import { servedAtCap } from '@/mcp-server/tools/served-at-cap.js';
+import { markdownLink } from '@cyanheads/mcp-ts-core/utils';
+import {
+  escapeInline,
+  escapeLines,
+  escapeQuoted,
+  quoteBody,
+} from '@/mcp-server/tools/markdown-escape.js';
+import {
+  clampSize,
+  type ServedSize,
+  servedAtCap,
+  sizeInput,
+} from '@/mcp-server/tools/size-input.js';
 import {
   type CursorStory,
   decodeThreadCursor,
@@ -23,26 +33,23 @@ import {
   isDeadlineCut,
   isRateLimited,
   normalizeUrl,
+  type OmittedCounts,
+  omittedSentence,
   REQUEST_TIMEOUT_MS,
+  rateLimitSentence,
   stripHtml,
+  waitFor,
 } from '@/services/hn/hn-service.js';
 import type { HnItem } from '@/services/hn/types.js';
 
-/** Most comments one call returns; a larger `maxComments` is served at this cap. */
+/** Most comments one call returns, each its own HN API request inside the call's time budget. */
 const MAX_COMMENTS_CAP = 200;
 
-/** Largest `maxComments` accepted; anything above it is rejected. */
-const MAX_COMMENTS_CEILING = 1000;
-
 /**
- * Most reply levels one call resolves; a larger `depth` is served at this cap.
- * Every issued cursor carries a depth at or below it, so it also bounds the
- * depth a cursor may claim.
+ * Most reply levels one call resolves. Every issued cursor carries a depth at
+ * or below it, so it also bounds the depth a cursor may claim.
  */
 const DEPTH_CAP = 10;
-
-/** Largest `depth` accepted; anything above it is rejected. */
-const DEPTH_CEILING = 100;
 
 /**
  * Most dead or deleted comments a notice names when the depth limit cut their
@@ -139,13 +146,13 @@ const ItemSchema = z
       .string()
       .optional()
       .describe(
-        'For a comment root, the title of the story or poll at storyId. Absent for other roots, when storyId is absent, when that story has no title (deleted, for example), and when it could not be loaded.',
+        'For a comment root, the title of the story or poll at storyId. Absent for other roots, when storyId is absent, when that story has no title (deleted, for example), and when it could not be loaded or HN has no record of it (notice says which).',
       ),
     storyUrl: z
       .string()
       .optional()
       .describe(
-        "External link URL of a comment root's story. Absent when that story is a text post with no link or could not be loaded, and on every root that is not a comment.",
+        "External link URL of a comment root's story. Absent when storyId is absent, when that story has no link (a text post, for example), when it could not be loaded or HN has no record of it (notice says which), and on every root that is not a comment.",
       ),
     poll: z.number().optional().describe('For a poll-option root, the ID of its poll.'),
     parts: z.array(z.number()).optional().describe('For a poll root, its option IDs in HN order.'),
@@ -165,7 +172,7 @@ const ItemSchema = z
       .array(OptionSchema)
       .optional()
       .describe(
-        'For a poll root, its options with text and votes in parts order, resolved at every depth including 0. Deleted and dead options are kept and marked; an option whose fetch failed is listed in failedIds instead. Options do not count toward maxComments or totalLoaded.',
+        'For a poll root, its options with text and votes in parts order, resolved at every depth including 0. Deleted and dead options are kept and marked; an option whose fetch failed is listed in failedIds instead, and notice counts the ones HN has no record of. Options do not count toward maxComments or totalLoaded.',
       ),
   })
   .describe('The root item: a story, comment, job, poll, or poll option.');
@@ -215,10 +222,10 @@ const COMMENTS_DIVIDER = '\n---\n';
 
 /** Heading that names the root's type, state, and — for a poll option — its poll. */
 function rootHeading(item: ThreadItem): string {
-  const state = item.deleted ? '[deleted] ' : item.dead ? '[dead] ' : '';
+  const state = `${item.deleted ? '[deleted] ' : ''}${item.dead ? '[dead] ' : ''}`;
   if (item.title) return `${state}${escapeInline(item.title)}`;
   const label = TYPE_LABELS[item.type] ?? item.type;
-  const author = item.deleted ? '' : ` by ${item.by ?? 'unknown'}`;
+  const author = item.deleted ? '' : ` by ${escapeInline(item.by ?? 'unknown')}`;
   const poll = item.poll != null ? ` on poll ${item.poll}` : '';
   return `${state}${label}${author}${poll}`;
 }
@@ -232,7 +239,7 @@ function renderOption(option: ThreadOption): string {
   ]
     .filter(Boolean)
     .join(' | ');
-  return `- ${meta}${option.text ? `: ${escapeInline(option.text)}` : ''}`;
+  return `- ${meta}${option.text ? `: ${escapeLines(option.text, '  ')}` : ''}`;
 }
 
 function renderRoot(item: ThreadItem): string {
@@ -251,16 +258,16 @@ function renderRoot(item: ThreadItem): string {
     item.poll != null ? `poll:${item.poll}` : null,
     item.parts?.length ? `parts:${item.parts.join(',')}` : null,
     item.score != null ? `${item.score} pts` : null,
-    item.by ? `by ${item.by}` : null,
+    item.by ? `by ${escapeInline(item.by)}` : null,
     item.descendants != null ? `${item.descendants} comments` : null,
-    item.childCount > 0 ? `${item.childCount} replies` : null,
+    `${item.childCount} replies`,
     date,
   ]
     .filter(Boolean)
     .join(' | ');
   const lines = [`## ${rootHeading(item)}\n${meta}`];
-  if (item.url) lines.push(item.url);
-  if (item.storyUrl) lines.push(item.storyUrl);
+  if (item.url) lines.push(markdownLink('link', item.url));
+  if (item.storyUrl) lines.push(markdownLink('story link', item.storyUrl));
   if (item.text) lines.push(quoteBody(item.text));
   if (item.options?.length) {
     lines.push(`\n**Options:**\n${item.options.map(renderOption).join('\n')}`);
@@ -271,17 +278,28 @@ function renderRoot(item: ThreadItem): string {
 /** Comments are separated by a blank line, which also ends each quoted body. */
 const COMMENT_SEPARATOR = '\n\n';
 
+/**
+ * A comment's header line, then its quoted body. Both start at the margin at
+ * every depth, since four leading spaces would make them indented code; the
+ * header's `depth:` and `parent:` carry the nesting. A comment with no author on
+ * record reads `unknown`: deleted comments never reach this list.
+ */
 function renderComment(c: ThreadComment): string {
-  // Cap visual indent at 10 levels — the depth value itself is rendered explicitly below.
-  const indent = '  '.repeat(Math.min(c.depth, 10));
-  const author = c.by ? (c.isOp ? `${c.by} (OP)` : c.by) : '[deleted]';
-  const date = c.time
-    ? `${new Date(c.time * 1000).toISOString().slice(0, 16).replace('T', ' ')} (t:${c.time})`
-    : '';
-  const replies = c.childCount > 0 ? ` | ${c.childCount} replies` : '';
-  const opTag = c.isOp ? ' | isOp:true' : '';
-  const header = `${indent}**${author}** (id:${c.id} | depth:${c.depth} | parent:${c.parentId}${opTag}${replies} | ${date})`;
-  return c.text ? `${header}\n${quoteBody(c.text, indent)}` : header;
+  const meta = [
+    `id:${c.id}`,
+    `depth:${c.depth}`,
+    `parent:${c.parentId}`,
+    c.isOp ? 'isOp:true' : null,
+    `${c.childCount} replies`,
+    c.time
+      ? `${new Date(c.time * 1000).toISOString().slice(0, 16).replace('T', ' ')} (t:${c.time})`
+      : null,
+  ]
+    .filter(Boolean)
+    .join(' | ');
+  const author = c.by ? escapeInline(c.by) : 'unknown';
+  const header = `**${author}${c.isOp ? ' (OP)' : ''}** (${meta})`;
+  return c.text ? `${header}\n${quoteBody(c.text)}` : header;
 }
 
 function renderThread(item: ThreadItem, comments: readonly ThreadComment[]): string {
@@ -310,8 +328,8 @@ interface WalkResult {
   failed: FrontierEntry[];
   /** A returned comment at the last allowed depth had replies the depth limit left unread. */
   liveDepthCut: boolean;
-  omittedDead: number;
-  omittedDeleted: number;
+  /** Comments reached and left out of `comments`, by kind. Failed ones are never counted. */
+  omitted: OmittedCounts;
   /**
    * Dead and deleted comments at the last allowed depth whose replies the depth
    * limit left unread, in traversal order. They are not in `comments`, so only
@@ -358,8 +376,7 @@ async function walkThread(
   const comments: ThreadComment[] = [];
   const failed: FrontierEntry[] = [];
   let { rateLimit } = args;
-  let omittedDeleted = 0;
-  let omittedDead = 0;
+  const omitted: OmittedCounts = { deleted: 0, dead: 0, missing: 0 };
   let liveDepthCut = false;
   const omittedDepthCut: number[] = [];
   let examined = 0;
@@ -423,9 +440,11 @@ async function walkThread(
           else if (isDeadlineCut(slot.error)) timeCut = true;
         } else if (slot.kind === 'item') {
           /** Omitted, but its live replies are still owed at their true depth. */
-          if (slot.item.deleted) omittedDeleted++;
-          else omittedDead++;
+          if (slot.item.deleted) omitted.deleted++;
+          else omitted.dead++;
           if (enqueueKids(slot.item, level)) omittedDepthCut.push(slot.item.id);
+        } else {
+          omitted.missing++;
         }
         visited++;
       }
@@ -444,8 +463,7 @@ async function walkThread(
     comments,
     failed,
     liveDepthCut,
-    omittedDead,
-    omittedDeleted,
+    omitted,
     omittedDepthCut,
     rateLimit,
     rest,
@@ -457,24 +475,31 @@ async function walkThread(
 // Story lookup — a comment root names only its parent
 // ---------------------------------------------------------------------------
 
-/** What a comment root's story lookup found. */
-interface StoryLookup {
-  /** Why no story was reached, worded for the notice. */
-  gap?: string;
+/** A story's title and link as `item` carries them; never in the cursor. */
+type StoryTitleAndUrl = Pick<ThreadItem, 'storyTitle' | 'storyUrl'>;
+
+/**
+ * How a comment root's story lookup ended. A `rateLimit` is the 429 that ended
+ * it; the traversal then fetches nothing more.
+ *
+ * - `loaded` — the story's item was fetched, whatever HN still sets on it.
+ * - `absent` — a cursor names the story, and HN answered `null` for it.
+ * - `failed` — a cursor names the story, and its fetch failed.
+ * - `unreached` — no story was found. `gap` says why, worded for the notice, and
+ *   `transient` marks a failure a later call may get past.
+ */
+type StoryLookup = {
   /** Parent links followed, one request each. */
   hops: number;
-  /** A 429 that ended the lookup; the traversal then fetches nothing more. */
-  rateLimit?: McpError;
-  story?: CursorStory;
-  /** The story's title and link as `item` carries them; never in the cursor. */
-  storyTitle?: string;
-  storyUrl?: string;
-  /** The lookup ended on a failure a later call may get past. */
-  transient?: true;
-}
+} & (
+  | { kind: 'loaded'; story: CursorStory; titleAndUrl: StoryTitleAndUrl }
+  | { kind: 'absent'; story: CursorStory }
+  | { kind: 'failed'; story: CursorStory; rateLimit?: McpError }
+  | { kind: 'unreached'; gap: string; rateLimit?: McpError; transient?: true }
+);
 
 /** A story item's title and link, decoded and keyed only when HN sets them. */
-function storyTitleAndUrl(story: HnItem): Pick<StoryLookup, 'storyTitle' | 'storyUrl'> {
+function storyTitleAndUrl(story: HnItem): StoryTitleAndUrl {
   const storyUrl = normalizeUrl(story.url);
   return {
     ...(story.title && { storyTitle: decodeHtmlEntities(story.title) }),
@@ -500,14 +525,19 @@ async function findStory(
   let hops = 0;
   while (next != null) {
     if (hops === MAX_STORY_HOPS) {
-      return { hops, gap: `it sits more than ${MAX_STORY_HOPS} levels below its story` };
+      return {
+        kind: 'unreached',
+        hops,
+        gap: `it sits more than ${MAX_STORY_HOPS} levels below its story`,
+      };
     }
-    if (Date.now() >= deadline) return { hops, gap: outOfTime, transient: true };
+    if (Date.now() >= deadline) return { kind: 'unreached', hops, gap: outOfTime, transient: true };
     hops++;
     const [slot] = await hn.fetchItems([next], ctx, deadline);
     if (slot?.kind === 'failed') {
       if (isRateLimited(slot.error)) {
         return {
+          kind: 'unreached',
           hops,
           gap: 'the HN API is rate-limiting this server',
           rateLimit: slot.error,
@@ -515,28 +545,32 @@ async function findStory(
         };
       }
       const gap = Date.now() >= deadline ? outOfTime : `ancestor ${next} failed to load`;
-      return { hops, gap, transient: true };
+      return { kind: 'unreached', hops, gap, transient: true };
     }
-    if (slot?.kind !== 'item') return { hops, gap: `ancestor ${next} does not exist` };
+    if (slot?.kind !== 'item') {
+      return { kind: 'unreached', hops, gap: `ancestor ${next} does not exist` };
+    }
     if (slot.item.type !== 'comment') {
       return {
+        kind: 'loaded',
         hops,
         story: { id: slot.item.id, by: slot.item.by },
-        ...storyTitleAndUrl(slot.item),
+        titleAndUrl: storyTitleAndUrl(slot.item),
       };
     }
     below = `ancestor ${slot.item.id}`;
     next = slot.item.parent;
   }
-  return { hops, gap: `HN lists no parent for ${below}` };
+  return { kind: 'unreached', hops, gap: `HN lists no parent for ${below}` };
 }
 
 /**
  * Fetch the title and link of the story a cursor names, the one request a
  * continuation page spends on it, bounded by the lookup's `deadline`. The
  * story's ID and author stay the cursor's, so a refetch never re-keys OP marks.
- * A missing story or a failed fetch leaves the title and link out; a 429 ends
- * the page as one during the lookup does; a cancellation propagates.
+ * A missing story or a failed fetch leaves the title and link out, which the
+ * notice reports; a 429 ends the page as one during the lookup does; a
+ * cancellation propagates.
  */
 async function reloadStory(
   hn: HnService,
@@ -545,11 +579,60 @@ async function reloadStory(
   deadline: number,
 ): Promise<StoryLookup> {
   const [slot] = await hn.fetchItems([story.id], ctx, deadline);
-  if (slot?.kind === 'item') return { hops: 0, story, ...storyTitleAndUrl(slot.item) };
-  if (slot?.kind === 'failed' && isRateLimited(slot.error)) {
-    return { hops: 0, story, rateLimit: slot.error };
+  if (slot?.kind === 'item') {
+    return { kind: 'loaded', hops: 0, story, titleAndUrl: storyTitleAndUrl(slot.item) };
   }
-  return { hops: 0, story };
+  if (slot?.kind !== 'failed') return { kind: 'absent', hops: 0, story };
+  return {
+    kind: 'failed',
+    hops: 0,
+    story,
+    ...(isRateLimited(slot.error) && { rateLimit: slot.error }),
+  };
+}
+
+/**
+ * The notice sentences a story lookup calls for, in order; none for a story that
+ * loaded with an author. `stop` is why the walk ended: any stop issues a cursor,
+ * and continuing with it looks the story up again. After a `rate_limited` stop
+ * that is the only retry offered, since the stop's own sentence names the wait.
+ */
+function storySentences(lookup: StoryLookup, stop: WalkStop | undefined): string[] {
+  if (lookup.kind === 'unreached') {
+    const retry = !lookup.transient
+      ? ''
+      : stop
+        ? ' Continuing with nextCursor retries the lookup.'
+        : lookup.rateLimit
+          ? ` Wait ${waitFor(lookup.rateLimit)}, then call again.`
+          : ' Call again to retry.';
+    return [
+      `Could not find the story this comment belongs to: ${lookup.gap}. storyId is absent and replies by the story's author are not marked isOp.${retry}`,
+    ];
+  }
+
+  const { id, by } = lookup.story;
+  const noAuthor = by
+    ? []
+    : [
+        `The story this comment belongs to (id ${id}) has no author on record, so no reply is marked isOp.`,
+      ];
+  switch (lookup.kind) {
+    case 'loaded':
+      return noAuthor;
+    case 'absent':
+      return [
+        ...noAuthor,
+        `HN has no record of story ${id}, so storyTitle and storyUrl are absent.`,
+      ];
+    case 'failed': {
+      const retry =
+        stop === 'rate_limited'
+          ? ''
+          : `; call hn_get_thread with itemId: ${id}, depth: 0 to fetch them`;
+      return [...noAuthor, `The title and link of story ${id} could not be loaded${retry}.`];
+    }
+  }
 }
 
 function projectOption(option: HnItem): ThreadOption {
@@ -560,18 +643,6 @@ function projectOption(option: HnItem): ThreadOption {
     ...(option.deleted && { deleted: true as const }),
     ...(option.dead && { dead: true as const }),
   };
-}
-
-/**
- * A 429's `Retry-After`, worded for a notice. A notice is authored Markdown and
- * the header is upstream text, so an HTTP-date (or anything else) is escaped.
- */
-function waitFor(rateLimit: McpError | undefined): string {
-  const retryAfter = rateLimit?.data?.retryAfter;
-  if (typeof retryAfter !== 'string') return 'several seconds';
-  return /^\d+$/.test(retryAfter)
-    ? `${retryAfter} seconds`
-    : `until ${escapeMarkdownInline(retryAfter)}`;
 }
 
 const plural = (n: number, one: string, many = `${one}s`) => (n === 1 ? one : many);
@@ -656,24 +727,20 @@ export const getThread = tool('hn_get_thread', {
       .number()
       .int()
       .describe('ID of the story, comment, job, poll, or poll option to fetch the thread for.'),
-    depth: z
-      .number()
-      .int()
-      .min(0)
-      .max(DEPTH_CEILING)
-      .default(3)
-      .describe(
-        `How many levels of replies to resolve, at most ${DEPTH_CAP} per call. 0 = just the item, no comments. 1 = direct replies only. A larger value is served at ${DEPTH_CAP}. Replies below the depth served are never fetched — to read them, raise depth up to ${DEPTH_CAP}, or call again with a comment from the deepest level returned, or one notice names, as itemId to drill into its subtree. Ignored when cursor is set: the depth the cursor was issued with applies.`,
-      ),
-    maxComments: z
-      .number()
-      .int()
-      .min(1)
-      .max(MAX_COMMENTS_CEILING)
-      .default(25)
-      .describe(
-        `Maximum comments in one response, across all depth levels, at most ${MAX_COMMENTS_CAP} per call. A larger value is served at ${MAX_COMMENTS_CAP}, and nextCursor continues from there. Highest-ranked top-level comments resolve first; replies fill in only after the level above is exhausted. When this limit stops the traversal, nextCursor continues it.`,
-      ),
+    depth: sizeInput({
+      cap: DEPTH_CAP,
+      min: 0,
+      default: 3,
+      describe: (clamping) =>
+        `How many levels of replies to resolve, at most ${DEPTH_CAP} per call. 0 = just the item, no comments. 1 = direct replies only.${clamping ? ` A larger value is served at ${DEPTH_CAP}.` : ''} Replies below the depth served are never fetched — to read them, raise depth up to ${DEPTH_CAP}, or call again with a comment from the deepest level returned, or one notice names, as itemId to drill into its subtree. Ignored when cursor is set: the depth the cursor was issued with applies.`,
+    }),
+    maxComments: sizeInput({
+      cap: MAX_COMMENTS_CAP,
+      min: 1,
+      default: 25,
+      describe: (clamping) =>
+        `Maximum comments in one response, across all depth levels, at most ${MAX_COMMENTS_CAP} per call.${clamping ? ` A larger value is served at ${MAX_COMMENTS_CAP}, and nextCursor continues from there.` : ''} Highest-ranked top-level comments resolve first; replies fill in only after the level above is exhausted. When this limit stops the traversal, nextCursor continues it.`,
+    }),
     cursor: z
       .string()
       .optional()
@@ -735,7 +802,7 @@ export const getThread = tool('hn_get_thread', {
       .string()
       .optional()
       .describe(
-        'Traversal context: counts of deleted/dead comments dropped, the IDs that failed to load and how to retry them, then what stopped the traversal and how to continue — nextCursor for a count, rate-limit, or time-budget stop, or a larger depth or a comment id as itemId for a depth cut — noting when the maxComments or depth that stopped it was served at its per-call cap. Dead or deleted comments whose replies the depth limit cut are named by id, to pass as itemId, on the page that reaches them, since comments omits them. Absent when nothing was dropped, failed, or left unread.',
+        'Traversal context: for a comment root, why its story was not found, why its title and link did not load, or that it has no author; counts of the deleted, dead, and missing comments dropped and of the poll options missing (missing = HN has no record of the ID); the IDs that failed to load and how to retry them, with how long to wait first when the HN API rate-limited any; then what stopped the traversal and how to continue — nextCursor for a count, rate-limit, or time-budget stop, or a larger depth or a comment id as itemId for a depth cut; and whether maxComments or depth was served at its per-call cap. Dead or deleted comments whose replies the depth limit cut are named by id, to pass as itemId, on the page that reaches them, since comments omits them. Absent when there is none of this to report.',
       ),
   },
   enrichmentTrailer: {
@@ -780,16 +847,22 @@ export const getThread = tool('hn_get_thread', {
         : resume?.story
           ? await reloadStory(hn, ctx, resume.story, lookupDeadline)
           : await findStory(hn, ctx, root, lookupDeadline);
+    const story = lookup?.kind === 'unreached' ? undefined : lookup?.story;
+    const lookupRateLimit = lookup && 'rateLimit' in lookup ? lookup.rateLimit : undefined;
 
+    const optionSlots = root.parts?.length ? await hn.fetchItems(root.parts, ctx, deadline) : [];
     const options: ThreadOption[] = [];
     const failedOptionIds: number[] = [];
+    let missingOptions = 0;
     let optionRateLimit: McpError | undefined;
-    for (const slot of root.parts?.length ? await hn.fetchItems(root.parts, ctx, deadline) : []) {
+    for (const slot of optionSlots) {
       if (slot.kind === 'item') {
         options.push(projectOption(slot.item));
       } else if (slot.kind === 'failed') {
         failedOptionIds.push(slot.id);
         if (isRateLimited(slot.error)) optionRateLimit ??= slot.error;
+      } else {
+        missingOptions++;
       }
     }
 
@@ -810,9 +883,8 @@ export const getThread = tool('hn_get_thread', {
       descendants: root.descendants,
       childCount: root.kids?.length ?? 0,
       ...(root.parent != null && { parent: root.parent }),
-      ...(lookup?.story && { storyId: lookup.story.id }),
-      ...(lookup?.storyTitle != null && { storyTitle: lookup.storyTitle }),
-      ...(lookup?.storyUrl != null && { storyUrl: lookup.storyUrl }),
+      ...(story && { storyId: story.id }),
+      ...(lookup?.kind === 'loaded' && lookup.titleAndUrl),
       ...(root.poll != null && { poll: root.poll }),
       ...(root.parts && root.parts.length > 0 && { parts: root.parts }),
       ...(root.deleted && { deleted: true as const }),
@@ -820,8 +892,26 @@ export const getThread = tool('hn_get_thread', {
       ...(options.length > 0 && { options }),
     };
 
-    const depth = resume?.depth ?? Math.min(input.depth, DEPTH_CAP);
-    const maxComments = Math.min(input.maxComments, MAX_COMMENTS_CAP);
+    /** Neither size is clamped when the call ignores it: a cursor brings its own depth, and depth 0 reads no comment for maxComments to limit. */
+    const depthSize: ServedSize = resume
+      ? { served: resume.depth }
+      : clampSize(ctx, {
+          tool: 'hn_get_thread',
+          param: 'depth',
+          requested: input.depth,
+          cap: DEPTH_CAP,
+        });
+    const depth = depthSize.served;
+    const maxCommentsSize: ServedSize =
+      depth === 0
+        ? { served: input.maxComments }
+        : clampSize(ctx, {
+            tool: 'hn_get_thread',
+            param: 'maxComments',
+            requested: input.maxComments,
+            cap: MAX_COMMENTS_CAP,
+          });
+    const maxComments = maxCommentsSize.served;
     const seed =
       resume?.frontier ??
       (depth > 0 ? (root.kids ?? []).map((id) => ({ id, level: 0, parentId: root.id })) : []);
@@ -829,8 +919,8 @@ export const getThread = tool('hn_get_thread', {
       deadline,
       depth,
       maxComments,
-      opAuthor: lookup ? lookup.story?.by : root.by,
-      rateLimit: optionRateLimit ?? lookup?.rateLimit,
+      opAuthor: lookup ? story?.by : root.by,
+      rateLimit: optionRateLimit ?? lookupRateLimit,
       seed,
     });
     const { comments, stop } = traversal;
@@ -857,31 +947,23 @@ export const getThread = tool('hn_get_thread', {
         depth,
         frontier: [...traversal.failed, ...traversal.rest],
         depthCut,
-        ...(lookup?.story && { story: lookup.story }),
+        ...(story && { story }),
       });
 
-    const noticeParts: string[] = [];
-    if (lookup?.gap) {
-      const retry = !lookup.transient
-        ? ''
-        : nextCursor
-          ? ' Continuing with nextCursor retries the lookup.'
-          : lookup.rateLimit
-            ? ` Wait ${waitFor(lookup.rateLimit)}, then call again.`
-            : ' Call again to retry.';
+    const noticeParts: string[] = lookup ? storySentences(lookup, stop) : [];
+    const { deleted, dead, missing } = traversal.omitted;
+    if (deleted > 0 || dead > 0 || missing > 0) {
       noticeParts.push(
-        `Could not find the story this comment belongs to: ${lookup.gap}. storyId is absent and replies by the story's author are not marked isOp.${retry}`,
-      );
-    } else if (lookup?.story && !lookup.story.by) {
-      noticeParts.push(
-        `The story this comment belongs to (id ${lookup.story.id}) has no author on record, so no reply is marked isOp.`,
+        `${deleted} deleted, ${dead} dead${missing > 0 ? `, ${missing} missing` : ''} — omitted from this view.`,
       );
     }
-    if (traversal.omittedDeleted > 0 || traversal.omittedDead > 0) {
-      noticeParts.push(
-        `${traversal.omittedDeleted} deleted, ${traversal.omittedDead} dead — omitted from this view.`,
-      );
-    }
+    const omittedOptions = omittedSentence(
+      { deleted: 0, dead: 0, missing: missingOptions },
+      optionSlots.length,
+      'option',
+      'in this poll',
+    );
+    if (omittedOptions) noticeParts.push(omittedOptions);
     if (failedCommentIds.length > 0) {
       const n = failedCommentIds.length;
       const retry = nextCursor
@@ -893,14 +975,21 @@ export const getThread = tool('hn_get_thread', {
     }
     if (failedOptionIds.length > 0) {
       const n = failedOptionIds.length;
+      /** Every page fetches the options, so after a rate limit the cursor retries them and the stop sentence names the wait. */
+      const retry =
+        stop === 'rate_limited'
+          ? ` Continuing with nextCursor retries ${plural(n, 'it', 'them')}.`
+          : `${rateLimitSentence(optionSlots)} Call again to retry.`;
       noticeParts.push(
-        `Could not fetch ${n} poll ${plural(n, 'option')} (${plural(n, 'id')} ${failedOptionIds.join(', ')}). Call again to retry.`,
+        `Could not fetch ${n} poll ${plural(n, 'option')} (${plural(n, 'id')} ${failedOptionIds.join(', ')}).${retry}`,
       );
     }
 
     const loaded =
       totalAvailable != null ? ` with ${loadedSoFar}/${totalAvailable} comments loaded` : '';
     const resumeHint = 'Pass nextCursor as cursor, with the same itemId, to continue.';
+    /** A cursor brings its own depth, so on a page it continued a larger one works only without it. */
+    const largerDepth = `depth (max ${DEPTH_CAP})${resume ? ' without cursor' : ''}`;
     /** Below the depth cap a larger depth reaches every omitted subtree, so a few names do. */
     const named = depth < DEPTH_CAP ? omittedCut.slice(0, OMITTED_IDS_NAMED) : omittedCut;
     const unnamed = omittedCut.length - named.length;
@@ -909,9 +998,7 @@ export const getThread = tool('hn_get_thread', {
       case 'count':
         noticeParts.push(
           `Stopped at maxComments ${maxComments}${loaded}.`,
-          ...(input.maxComments > MAX_COMMENTS_CAP
-            ? [servedAtCap('maxComments', input.maxComments, MAX_COMMENTS_CAP)]
-            : []),
+          ...(maxCommentsSize.sentence ? [maxCommentsSize.sentence] : []),
           resumeHint,
         );
         break;
@@ -934,10 +1021,10 @@ export const getThread = tool('hn_get_thread', {
         if (depthCut && depth === 0) {
           /** No comment was returned to drill into, so a larger depth is the only way in. */
           noticeParts.push(
-            `The depth limit (${depth}) left replies unread${loaded}. Raise depth (max ${DEPTH_CAP}) to read them.`,
+            `The depth limit (${depth}) left replies unread${loaded}. Raise ${largerDepth} to read them.`,
           );
         } else if (depthCut) {
-          const raise = depth < DEPTH_CAP ? `Raise depth (max ${DEPTH_CAP}), or pass` : 'Pass';
+          const raise = depth < DEPTH_CAP ? `Raise ${largerDepth}, or pass` : 'Pass';
           /** With a cursor its depth applies; the cap is named only when it is what was served. */
           const overCap = input.depth > DEPTH_CAP && depth === DEPTH_CAP;
           /**
@@ -962,28 +1049,27 @@ export const getThread = tool('hn_get_thread', {
             ...(overCap ? [servedAtCap('depth', input.depth, DEPTH_CAP)] : []),
             `${raise} the id of ${targets.join(', or of ')}${targets.length > 1 ? ',' : ''} as itemId to read its subtree.`,
           );
-        } else if (resume && totalLoaded === 0 && noticeParts.length === 0) {
-          noticeParts.push(
-            'No comments remain past this cursor; the thread has been read to the end.',
-          );
         }
         break;
     }
     /** A page nextCursor continues reports the depth cut later, by flag alone, so it names them now. */
     if (stop && omittedCut.length > 0) {
       const n = omittedCut.length;
-      const raiseAll = unnamed > 0 ? `, or raise depth (max ${DEPTH_CAP}) to read them all` : '';
+      const raiseAll = unnamed > 0 ? `, or raise ${largerDepth} to read them all` : '';
       noticeParts.push(
         `${n} omitted ${plural(n, 'comment')} (${omittedIds}) ${plural(n, 'has', 'have')} replies below the depth limit, which nextCursor does not reach; pass ${plural(n, 'its id', 'an id')} as itemId to read ${plural(n, 'its', "that comment's")} subtree${raiseAll}.`,
       );
     }
+    /** A size served at its cap is named once: beside the stop or cut it caused, above, or else here. */
+    if (depthSize.sentence && (stop || !depthCut)) noticeParts.push(depthSize.sentence);
+    if (maxCommentsSize.sentence && stop !== 'count') noticeParts.push(maxCommentsSize.sentence);
 
     ctx.log.info('Resolved thread', {
       itemId: input.itemId,
       comments: totalLoaded,
       failed: failedIds.length,
       stop,
-      ...(lookup && { storyId: lookup.story?.id, storyHops: lookup.hops }),
+      ...(lookup && { storyId: story?.id, storyHops: lookup.hops }),
     });
 
     const capped = stop === 'count' || stop === 'examined';

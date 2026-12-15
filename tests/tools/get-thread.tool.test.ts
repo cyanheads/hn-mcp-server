@@ -4,10 +4,11 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, rateLimited } from '@cyanheads/mcp-ts-core/errors';
 import {
   createMockContext as createFrameworkMockContext,
   getEnrichment,
+  type MockContextLogger,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { encodeCursor, logger } from '@cyanheads/mcp-ts-core/utils';
@@ -42,6 +43,7 @@ import {
   stubHangAroundRateLimit,
   stubHnApi,
 } from '../helpers/hn-api-stub.js';
+import { parseStrictLimits } from '../helpers/strict-limits.js';
 
 rejectUnmockedFetch();
 
@@ -424,10 +426,10 @@ describe('hn_get_thread format', () => {
     expect(text).toContain('Test Story');
     expect(text).toContain('42 pts');
     expect(text).toContain('by alice');
-    expect(text).toContain('https://example.com');
+    expect(text).toContain('[link](<https://example.com>)');
   });
 
-  it('formats story with indented comment tree', () => {
+  it('formats a comment tree flat, each header naming its depth, parent, and reply count', () => {
     const result = {
       item: {
         id: 1,
@@ -462,11 +464,100 @@ describe('hn_get_thread format', () => {
 
     const blocks = format(result as Parameters<typeof format>[0]);
     const text = firstText(blocks);
-    expect(text).toContain('id:1 | type:story | 10 pts | by alice | 2 comments | 1 replies');
-    expect(text).toContain('**bob** (id:10 | depth:0 | parent:1 | 1 replies');
-    expect(text).toContain('Top-level');
-    expect(text).toContain('**carol** (id:20');
-    expect(text).toContain('\n  > Nested reply');
+    expect(text).toBe(
+      [
+        '## Test Story',
+        'id:1 | type:story | 10 pts | by alice | 2 comments | 1 replies',
+        '',
+        '---',
+        '',
+        '**bob** (id:10 | depth:0 | parent:1 | 1 replies | 1970-01-01 00:16 (t:1001))',
+        '> ```',
+        '> Top-level',
+        '> ```',
+        '',
+        '**carol** (id:20 | depth:1 | parent:10 | 0 replies | 1970-01-01 00:16 (t:1002))',
+        '> ```',
+        '> Nested reply',
+        '> ```',
+      ].join('\n'),
+    );
+  });
+
+  it.each([
+    [0, '0 replies'],
+    [1, '1 replies'],
+    [2, '2 replies'],
+  ])('states a reply count of %i on the root and in a comment header', (childCount, replies) => {
+    const blocks = format({
+      item: { id: 1, type: 'story', by: 'alice', title: 'T', childCount },
+      comments: [{ id: 10, by: 'bob', time: 1001, depth: 0, parentId: 1, childCount }],
+    });
+
+    expect(firstText(blocks).split('\n')).toEqual([
+      '## T',
+      `id:1 | type:story | by alice | ${replies}`,
+      '',
+      '---',
+      '',
+      `**bob** (id:10 | depth:0 | parent:1 | ${replies} | 1970-01-01 00:16 (t:1001))`,
+    ]);
+  });
+
+  it('orders a comment header as id, depth, parent, isOp, replies, then date', () => {
+    const blocks = format({
+      item: { id: 1, type: 'story', by: 'alice', title: 'T', childCount: 1 },
+      comments: [
+        { id: 10, by: 'alice', time: 1001, depth: 0, parentId: 1, childCount: 2, isOp: true },
+      ],
+    });
+
+    expect(firstText(blocks).split('\n').at(-1)).toBe(
+      '**alice (OP)** (id:10 | depth:0 | parent:1 | isOp:true | 2 replies | 1970-01-01 00:16 (t:1001))',
+    );
+  });
+
+  it.each([
+    [{ deleted: true }, '[deleted] '],
+    [{ dead: true }, '[dead] '],
+    [{ deleted: true, dead: true }, '[deleted] [dead] '],
+    [{}, ''],
+  ] as const)('heads a root flagged %j with every mark it carries', (flags, marks) => {
+    const heading = (item: { title?: string; type: string }) =>
+      firstText(format({ item: { id: 5, childCount: 0, ...item, ...flags }, comments: [] })).split(
+        '\n',
+      )[0];
+
+    expect(heading({ type: 'story', title: 'Story title' })).toBe(`## ${marks}Story title`);
+    /** A deleted root has no author on record, so its heading names none. */
+    expect(heading({ type: 'story' })).toBe(
+      `## ${marks}Story${'deleted' in flags ? '' : ' by unknown'}`,
+    );
+  });
+
+  it('heads a live comment that has no author with "unknown", not as deleted', () => {
+    const blocks = format({
+      item: { id: 1, type: 'story', by: 'alice', title: 'T', childCount: 1 },
+      comments: [{ id: 10, time: 1001, text: 'hi', depth: 0, parentId: 1, childCount: 0 }],
+    });
+
+    expect(firstText(blocks).split('\n').slice(5)).toEqual([
+      '**unknown** (id:10 | depth:0 | parent:1 | 0 replies | 1970-01-01 00:16 (t:1001))',
+      '> ```',
+      '> hi',
+      '> ```',
+    ]);
+  });
+
+  it('ends a comment header after its reply count when the comment has no time', () => {
+    const blocks = format({
+      item: { id: 1, type: 'story', by: 'alice', title: 'T', childCount: 1 },
+      comments: [{ id: 10, by: 'bob', depth: 0, parentId: 1, childCount: 0 }],
+    });
+
+    expect(firstText(blocks).split('\n').at(-1)).toBe(
+      '**bob** (id:10 | depth:0 | parent:1 | 0 replies)',
+    );
   });
 
   it('marks OP comments with "(OP)" suffix in author line', () => {
@@ -524,7 +615,7 @@ describe('hn_get_thread input validation', () => {
     expect(() => getThread.input.parse({})).toThrow();
   });
 
-  it('defaults depth to 3 and accepts 0 up to the 100 ceiling', () => {
+  it('defaults depth to 3 and accepts 0 or more, above the per-call cap included', () => {
     const defaults = getThread.input.parse({ itemId: 1 });
     expect(defaults.depth).toBe(3);
 
@@ -535,13 +626,12 @@ describe('hn_get_thread input validation', () => {
     expect(ten.depth).toBe(10);
 
     expect(getThread.input.parse({ itemId: 1, depth: 11 }).depth).toBe(11);
-    expect(getThread.input.parse({ itemId: 1, depth: 100 }).depth).toBe(100);
+    expect(getThread.input.parse({ itemId: 1, depth: 101 }).depth).toBe(101);
 
     expect(() => getThread.input.parse({ itemId: 1, depth: -1 })).toThrow();
-    expect(() => getThread.input.parse({ itemId: 1, depth: 101 })).toThrow();
   });
 
-  it('defaults maxComments to 25 and accepts 1 up to the 1,000 ceiling', () => {
+  it('defaults maxComments to 25 and accepts 1 or more, above the per-call cap included', () => {
     const defaults = getThread.input.parse({ itemId: 1 });
     expect(defaults.maxComments).toBe(25);
 
@@ -552,24 +642,27 @@ describe('hn_get_thread input validation', () => {
     expect(max.maxComments).toBe(200);
 
     expect(getThread.input.parse({ itemId: 1, maxComments: 201 }).maxComments).toBe(201);
-    expect(getThread.input.parse({ itemId: 1, maxComments: 1000 }).maxComments).toBe(1000);
+    expect(getThread.input.parse({ itemId: 1, maxComments: 1001 }).maxComments).toBe(1001);
 
     expect(() => getThread.input.parse({ itemId: 1, maxComments: 0 })).toThrow();
-    expect(() => getThread.input.parse({ itemId: 1, maxComments: 1001 })).toThrow();
   });
 
-  it('advertises the ceilings and describes each per-call cap', () => {
+  it('advertises no maximum and describes each per-call cap', () => {
     const schema = z.toJSONSchema(getThread.input) as {
       properties: Record<string, { maximum?: number; description?: string }>;
     };
     const { depth, maxComments } = schema.properties;
 
-    expect(depth?.maximum).toBe(100);
+    expect(depth).toMatchObject({ type: 'integer', minimum: 0, default: 3 });
+    expect(depth).not.toHaveProperty('maximum');
     expect(depth?.description).toMatch(/at most 10 per call/);
-    expect(depth?.description).toMatch(/served at 10\b/);
-    expect(maxComments?.maximum).toBe(1000);
+    expect(depth?.description).toMatch(/A larger value is served at 10\./);
+    expect(maxComments).toMatchObject({ type: 'integer', minimum: 1, default: 25 });
+    expect(maxComments).not.toHaveProperty('maximum');
     expect(maxComments?.description).toMatch(/at most 200 per call/);
-    expect(maxComments?.description).toMatch(/served at 200\b/);
+    expect(maxComments?.description).toMatch(
+      /A larger value is served at 200, and nextCursor continues from there\./,
+    );
   });
 
   it('describes a missing isOp as unknown when the root has no author, as well as when notice says so', () => {
@@ -629,7 +722,7 @@ describe('hn_get_thread — security and edge cases', () => {
     expect(firstText(blocks)).toContain('Comment by unknown');
   });
 
-  it('format() caps indent depth at 10 regardless of actual depth value', () => {
+  it('format() starts a comment and its body at the margin, whatever its depth', () => {
     const result = {
       item: { id: 1, type: 'story' as const, by: 'alice', title: 'Deep', childCount: 1 },
       comments: [
@@ -645,11 +738,13 @@ describe('hn_get_thread — security and edge cases', () => {
       ],
     };
     const blocks = getThread.format!(result);
-    const text = firstText(blocks);
-    // Capped at 10 means at most 20 spaces of indent (10 * 2 spaces each)
-    const commentLine = text.split('\n').find((l) => l.includes('deeply_nested'))!;
-    const leadingSpaces = commentLine.match(/^ */)?.[0]?.length ?? 0;
-    expect(leadingSpaces).toBeLessThanOrEqual(20);
+    /** Four leading spaces would make a line indented code, so depth shows only in the header. */
+    expect(firstText(blocks).split('\n').slice(5)).toEqual([
+      '**deeply_nested** (id:99 | depth:15 | parent:1 | 0 replies | 1970-01-01 00:16 (t:1000))',
+      '> ```',
+      '> way down here',
+      '> ```',
+    ]);
   });
 
   it('format() output does not contain raw secrets or env variables', async () => {
@@ -1079,7 +1174,9 @@ describe('hn_get_thread — maxComments and depth above the per-call cap', () =>
   /** Every comment and ancestor the calls asked HN for, in request order. */
   let requested: number[];
 
-  const NO_TRUNCATION = ['truncated', 'truncationReason', 'nextCursor', 'shown', 'cap', 'notice'];
+  /** The fields a page carries only when something stopped the walk or cut it. */
+  const NO_CUT = ['truncated', 'truncationReason', 'nextCursor', 'shown', 'cap'];
+  const NO_TRUNCATION = [...NO_CUT, 'notice'];
 
   function call(input: Record<string, unknown>): Promise<ToolResult> {
     return runToolContract(getThread, input as never, { context: { errors: getThread.errors } });
@@ -1169,7 +1266,7 @@ describe('hn_get_thread — maxComments and depth above the per-call cap', () =>
       );
     });
 
-    it('serves the 1,000 ceiling as 200 comments, naming the cap and the cursor', async () => {
+    it('serves maxComments: 1000 as 200 comments, naming the cap and the cursor', async () => {
       const { kids } = serveWide(300);
       const result = await call({ itemId: 1, depth: 1, maxComments: 1000 });
       const sc = okStructured(result);
@@ -1182,18 +1279,51 @@ describe('hn_get_thread — maxComments and depth above the per-call cap', () =>
       expect(allText(result)).toContain(sc.notice as string);
     });
 
-    it('rejects maxComments above the 1,000 ceiling before any upstream call', async () => {
-      serveWide(3);
-      const result = await call({ itemId: 1, maxComments: 1001 });
+    it.each([1001, Number.MAX_SAFE_INTEGER])(
+      'serves maxComments: %i as 200, fetching no more than 200 does',
+      async (maxComments) => {
+        const { kids } = serveWide(300);
+        const sc = okStructured(await call({ itemId: 1, depth: 1, maxComments }));
+
+        expect(requested).toEqual(kids.slice(0, 200));
+        expect(commentIds(sc)).toEqual(kids.slice(0, 200));
+        expect(sc).toMatchObject({ shown: 200, cap: 200, truncationReason: 'count' });
+        expect(sc.notice).toBe(
+          `Stopped at maxComments 200 with 200/300 comments loaded. maxComments ${maxComments} is above the per-call cap of 200, so this call served maxComments: 200. ${resume}`,
+        );
+      },
+    );
+
+    it.each([
+      ['maxComments', 0, 'Too small: expected number to be >=1'],
+      ['maxComments', -1, 'Too small: expected number to be >=1'],
+      ['maxComments', 1.5, 'Invalid input: expected int, received number'],
+      ['maxComments', 1e20, 'Too big: expected int to be <=9007199254740991'],
+      ['depth', -1, 'Too small: expected number to be >=0'],
+      ['depth', 1.5, 'Invalid input: expected int, received number'],
+      ['depth', 1e20, 'Too big: expected int to be <=9007199254740991'],
+    ])('rejects %s: %s before any upstream call', async (param, value, message) => {
+      const result = await call({ itemId: 1, [param]: value });
       const error = wireError(result);
 
       expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
-      expect(error.data?.issues).toEqual([
-        expect.objectContaining({ code: 'too_big', path: ['maxComments'], maximum: 1000 }),
-      ]);
-      expect(allText(result)).toContain('maxComments');
+      expect(error.data).toMatchObject({
+        reason: 'invalid_arguments',
+        issues: { 0: { path: [param], message } },
+      });
+      expect(allText(result)).toContain(`${param}: ${message}`);
       expect(hn.fetchItem).not.toHaveBeenCalled();
-      expect(hn.fetchItems).not.toHaveBeenCalled();
+    });
+
+    it('says nothing about an over-cap value at depth 0, where no comment is read', async () => {
+      serveWide(3);
+      const result = await call({ itemId: 1, depth: 0, maxComments: 1000 });
+
+      expect(requested).toEqual([]);
+      expect(okStructured(result).notice).toBe(
+        'The depth limit (0) left replies unread with 0/3 comments loaded. Raise depth (max 10) to read them.',
+      );
+      expect(allText(result)).not.toContain('per-call cap');
     });
 
     it('pages an over-cap request through the cursor at 200 a page, past the first level, to every comment once', async () => {
@@ -1220,7 +1350,9 @@ describe('hn_get_thread — maxComments and depth above the per-call cap', () =>
       expect(pages[1]).toMatchObject({ shown: 200, cap: 200, truncationReason: 'count' });
       /** The second page straddles the levels: the last 100 top-level comments, then 100 replies. */
       expect(depths(pages[1]!)).toEqual([...Array(100).fill(0), ...Array(100).fill(1)]);
-      for (const key of NO_TRUNCATION) expect(pages[2]).not.toHaveProperty(key);
+      /** The last page reads to the end, and the same maxComments was still served at the cap. */
+      expect(pages[2]!.notice).toBe(overCap);
+      for (const key of NO_CUT) expect(pages[2]).not.toHaveProperty(key);
     });
 
     it('continues an over-cap first page at the maxComments the next call passes', async () => {
@@ -1235,7 +1367,7 @@ describe('hn_get_thread — maxComments and depth above the per-call cap', () =>
       expect(next.notice).toBe(`Stopped at maxComments 50 with 250/300 comments loaded. ${resume}`);
     });
 
-    it('leaves the sentence out when the per-call item ceiling, not the cap, stopped the page', async () => {
+    it('closes the notice with the sentence when the per-call item ceiling, not the cap, stopped the page', async () => {
       const kids = Array.from({ length: 1_005 }, (_, i) => 10_000 + i);
       const deleted = Object.fromEntries(
         kids.map((id) => [id, { id, type: 'comment', deleted: true, parent: 1 } as HnItem]),
@@ -1247,7 +1379,7 @@ describe('hn_get_thread — maxComments and depth above the per-call cap', () =>
       expect(requested).toHaveLength(1_000);
       expect(sc).toMatchObject({ totalLoaded: 0, truncationReason: 'count', cap: 200 });
       expect(sc.notice).toBe(
-        `1000 deleted, 0 dead — omitted from this view. Stopped after examining 1,000 items in one call with 0/1005 comments loaded. ${resume}`,
+        `1000 deleted, 0 dead — omitted from this view. Stopped after examining 1,000 items in one call with 0/1005 comments loaded. ${resume} maxComments 500 is above the per-call cap of 200, so this call served maxComments: 200.`,
       );
     });
   });
@@ -1278,7 +1410,7 @@ describe('hn_get_thread — maxComments and depth above the per-call cap', () =>
       );
     });
 
-    it('serves the 100 ceiling at 10, and the depth-9 comment it names opens the rest of the chain', async () => {
+    it('serves depth: 100 at 10, and the depth-9 comment it names opens the rest of the chain', async () => {
       const chain = serveChain(25);
       const first = okStructured(await call({ itemId: 1, depth: 100 }));
       const overCap = 'depth 100 is above the per-call cap of 10, so this call served depth: 10.';
@@ -1301,29 +1433,32 @@ describe('hn_get_thread — maxComments and depth above the per-call cap', () =>
       );
     });
 
-    it('rejects depth above the 100 ceiling before any upstream call', async () => {
-      serveChain(3);
-      const result = await call({ itemId: 1, depth: 101 });
-      const error = wireError(result);
+    it.each([101, Number.MAX_SAFE_INTEGER])(
+      'serves depth: %i as 10, fetching no more than 10 does',
+      async (depth) => {
+        const chain = serveChain(12);
+        const sc = okStructured(await call({ itemId: 1, depth }));
 
-      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
-      expect(error.data?.issues).toEqual([
-        expect.objectContaining({ code: 'too_big', path: ['depth'], maximum: 100 }),
-      ]);
-      expect(allText(result)).toContain('depth');
-      expect(hn.fetchItem).not.toHaveBeenCalled();
-      expect(hn.fetchItems).not.toHaveBeenCalled();
-    });
+        expect(requested).toEqual(chain.slice(0, 10));
+        expect(commentIds(sc)).toEqual(chain.slice(0, 10));
+        expect(sc.notice).toBe(
+          `The depth limit (10) left replies unread with 10/12 comments loaded. depth ${depth} is above the per-call cap of 10, so this call served depth: 10. ${drillIn}`,
+        );
+      },
+    );
 
-    it('reads a chain exactly 10 levels deep in full at an over-cap depth, with no cut and no notice', async () => {
+    it('reads a chain exactly 10 levels deep in full at an over-cap depth, with no cut, and says what it served', async () => {
       const chain = serveChain(10);
       const result = await call({ itemId: 1, depth: 100 });
       const sc = okStructured(result);
 
       expect(commentIds(sc)).toEqual(chain);
       expect((sc.comments as unknown[]).at(-1)).toMatchObject({ id: 19, depth: 9, childCount: 0 });
-      for (const key of NO_TRUNCATION) expect(sc).not.toHaveProperty(key);
-      expect(allText(result)).not.toContain('per-call cap');
+      expect(sc.notice).toBe(
+        'depth 100 is above the per-call cap of 10, so this call served depth: 10.',
+      );
+      expect(allText(result)).toContain(sc.notice as string);
+      for (const key of NO_CUT) expect(sc).not.toHaveProperty(key);
     });
 
     it('cuts a chain 11 levels deep at the cap, one reply short', async () => {
@@ -1337,25 +1472,93 @@ describe('hn_get_thread — maxComments and depth above the per-call cap', () =>
       );
     });
 
-    it('adds nothing on a tree shallower than the cap, serving it as the cap would', async () => {
+    it('adds only the two sentences, depth first, on a tree read in full', async () => {
       serveWide(3, 2);
       const overCap = await call({ itemId: 1, depth: 50, maxComments: 500 });
-      const atCap = await call({ itemId: 1, depth: 10, maxComments: 200 });
-      const sc = okStructured(overCap);
+      const atCap = okStructured(await call({ itemId: 1, depth: 10, maxComments: 200 }));
+      const { notice, ...rest } = okStructured(overCap);
 
-      expect(commentIds(sc)).toEqual([1000, 1001, 1002, 2000, 2001]);
-      expect(sc).toEqual(okStructured(atCap));
-      expect(allText(overCap)).toBe(allText(atCap));
-      for (const key of NO_TRUNCATION) expect(sc).not.toHaveProperty(key);
+      expect(commentIds(rest)).toEqual([1000, 1001, 1002, 2000, 2001]);
+      expect(rest).toEqual(atCap);
+      for (const key of NO_TRUNCATION) expect(atCap).not.toHaveProperty(key);
+      expect(notice).toBe(
+        'depth 50 is above the per-call cap of 10, so this call served depth: 10. maxComments 500 is above the per-call cap of 200, so this call served maxComments: 200.',
+      );
+      expect(allText(overCap)).toContain(notice as string);
     });
 
-    it('returns an empty terminal page for a story with no comments at both ceilings', async () => {
+    it('carries both sentences on the empty terminal page of a story with no comments', async () => {
       serve({ descendants: 0, kids: [] }, {});
       const sc = okStructured(await call({ itemId: 1, depth: 100, maxComments: 1000 }));
 
       expect(sc.comments).toEqual([]);
       expect(sc).toMatchObject({ totalLoaded: 0, totalAvailable: 0 });
-      for (const key of NO_TRUNCATION) expect(sc).not.toHaveProperty(key);
+      expect(sc.notice).toBe(
+        'depth 100 is above the per-call cap of 10, so this call served depth: 10. maxComments 1000 is above the per-call cap of 200, so this call served maxComments: 200.',
+      );
+      for (const key of NO_CUT) expect(sc).not.toHaveProperty(key);
+    });
+
+    it('names depth last when maxComments stopped the page, and maxComments last when depth cut it', async () => {
+      serveWide(300);
+      const stopped = okStructured(await call({ itemId: 1, depth: 11, maxComments: 201 }));
+      expect(stopped.notice).toBe(
+        `Stopped at maxComments 200 with 200/300 comments loaded. maxComments 201 is above the per-call cap of 200, so this call served maxComments: 200. ${resume} depth 11 is above the per-call cap of 10, so this call served depth: 10.`,
+      );
+
+      serveChain(12);
+      const cut = okStructured(await call({ itemId: 1, depth: 11, maxComments: 201 }));
+      expect(cut.notice).toBe(
+        `The depth limit (10) left replies unread with 10/12 comments loaded. depth 11 is above the per-call cap of 10, so this call served depth: 10. ${drillIn} maxComments 201 is above the per-call cap of 200, so this call served maxComments: 200.`,
+      );
+    });
+
+    it('closes a rate-limited page with both sentences, after its omitted count, failure, and wait', async () => {
+      serve({ descendants: 3, kids: [10, 11, 12] }, {});
+      hn.fetchItems.mockResolvedValueOnce([
+        ...slotsOf([comment(10, 1), { id: 11, type: 'comment', dead: true, parent: 1 }]),
+        {
+          kind: 'failed',
+          id: 12,
+          error: rateLimited('throttled', { reason: 'upstream_rate_limited', retryAfter: '7' }),
+        },
+      ]);
+
+      const result = await call({ itemId: 1, depth: 50, maxComments: 500 });
+      const sc = okStructured(result);
+
+      expect(sc).toMatchObject({ truncationReason: 'rate_limited', failedIds: [12] });
+      expect(sc.notice).toBe(
+        '0 deleted, 1 dead — omitted from this view. Could not fetch 1 comment (id 12); its replies were not reached either. nextCursor carries it, so continuing retries it; or pass an id as itemId to fetch that comment and its replies. Stopped early: the HN API is rate-limiting this server with 1/3 comments loaded. Wait 7 seconds, then pass nextCursor as cursor, with the same itemId, to resume; comments that failed to load are retried first. depth 50 is above the per-call cap of 10, so this call served depth: 10. maxComments 500 is above the per-call cap of 200, so this call served maxComments: 200.',
+      );
+      expect(allText(result)).toContain(sc.notice as string);
+    });
+
+    it('logs each clamped input, and none at its cap or ignored by the call', async () => {
+      serveWide(3);
+      const clamps = async (input: Record<string, unknown>) => {
+        const ctx = createMockContext();
+        await getThread.handler(parse(input), ctx);
+        return (ctx.log as MockContextLogger).calls
+          .filter((c) => c.msg === 'Served a size input at its per-call cap')
+          .map((c) => c.data);
+      };
+      const cursor = encodeThreadCursor({
+        itemId: 1,
+        depth: 10,
+        offset: 1,
+        depthCut: false,
+        frontier: [{ id: 1001, level: 0, parentId: 1 }],
+      });
+      const depth = { tool: 'hn_get_thread', param: 'depth', requested: 11, cap: 10 };
+      const maxComments = { tool: 'hn_get_thread', param: 'maxComments', requested: 201, cap: 200 };
+
+      expect(await clamps({ depth: 10, maxComments: 200 })).toEqual([]);
+      expect(await clamps({ depth: 11, maxComments: 201 })).toEqual([depth, maxComments]);
+      /** The cursor's depth applies, so the one passed is ignored; maxComments still sizes the page. */
+      expect(await clamps({ depth: 11, maxComments: 201, cursor })).toEqual([maxComments]);
+      /** Depth 0 reads no comment for maxComments to limit. */
+      expect(await clamps({ depth: 0, maxComments: 201 })).toEqual([]);
     });
 
     it('carries the served depth in the cursor and reports the cut where the cursor runs out', async () => {
@@ -1364,7 +1567,9 @@ describe('hn_get_thread — maxComments and depth above the per-call cap', () =>
 
       const first = okStructured(await call({ itemId: 1, depth: 50, maxComments: 4 }));
       expect(commentIds(first)).toEqual([10, 100, 11, 12]);
-      expect(first.notice).toBe(`Stopped at maxComments 4 with 4/13 comments loaded. ${resume}`);
+      expect(first.notice).toBe(
+        `Stopped at maxComments 4 with 4/13 comments loaded. ${resume} depth 50 is above the per-call cap of 10, so this call served depth: 10.`,
+      );
 
       const second = okStructured(
         await call({ itemId: 1, depth: 50, maxComments: 4, cursor: first.nextCursor }),
@@ -1406,8 +1611,17 @@ describe('hn_get_thread — maxComments and depth above the per-call cap', () =>
       expect(commentIds(next)).toEqual([11]);
       expect(next).toMatchObject({ truncationReason: 'depth' });
       expect(next.notice).toBe(
-        'The depth limit (2) left replies unread with 2/5 comments loaded. Raise depth (max 10), or pass the id of a depth-1 comment that shows replies as itemId to read its subtree.',
+        'The depth limit (2) left replies unread with 2/5 comments loaded. Raise depth (max 10) without cursor, or pass the id of a depth-1 comment that shows replies as itemId to read its subtree.',
       );
+    });
+
+    it('says nothing about an over-cap depth on a cursor page that reads to the end with no cut', async () => {
+      serveWide(3);
+      const first = okStructured(await call({ itemId: 1, depth: 10, maxComments: 2 }));
+      const last = okStructured(await call({ itemId: 1, depth: 50, cursor: first.nextCursor }));
+
+      expect(commentIds(last)).toEqual([1002]);
+      for (const key of NO_TRUNCATION) expect(last).not.toHaveProperty(key);
     });
 
     it('rejects a cursor carrying a depth above the cap as invalid_cursor, since none is issued', async () => {
@@ -1429,6 +1643,47 @@ describe('hn_get_thread — maxComments and depth above the per-call cap', () =>
       });
       expect(hn.fetchItem).not.toHaveBeenCalled();
     });
+  });
+
+  it('advertises and enforces 10 and 200 under HN_CLAMP_LIMITS=false, serving each with no sentence', async () => {
+    await parseStrictLimits();
+    const { getThread: strict } = await import('@/mcp-server/tools/definitions/get-thread.tool.js');
+    const service = await import('@/services/hn/hn-service.js');
+    (service.getHnService as Mock).mockReturnValue(hn);
+
+    const { depth, maxComments } = (
+      z.toJSONSchema(strict.input) as {
+        properties: Record<string, { maximum?: number; description?: string }>;
+      }
+    ).properties;
+    expect(depth).toMatchObject({ type: 'integer', minimum: 0, maximum: 10, default: 3 });
+    expect(depth?.description).toBe(
+      'How many levels of replies to resolve, at most 10 per call. 0 = just the item, no comments. 1 = direct replies only. Replies below the depth served are never fetched — to read them, raise depth up to 10, or call again with a comment from the deepest level returned, or one notice names, as itemId to drill into its subtree. Ignored when cursor is set: the depth the cursor was issued with applies.',
+    );
+    expect(maxComments).toMatchObject({ type: 'integer', minimum: 1, maximum: 200, default: 25 });
+    expect(maxComments?.description).toBe(
+      'Maximum comments in one response, across all depth levels, at most 200 per call. Highest-ranked top-level comments resolve first; replies fill in only after the level above is exhausted. When this limit stops the traversal, nextCursor continues it.',
+    );
+
+    serveWide(3);
+    for (const [param, value, cap] of [
+      ['depth', 11, 10],
+      ['maxComments', 201, 200],
+    ] as const) {
+      const rejected = await runToolContract(strict, { itemId: 1, [param]: value });
+      expect(wireError(rejected).data).toMatchObject({
+        reason: 'invalid_arguments',
+        issues: [{ path: [param], code: 'too_big', maximum: cap }],
+      });
+      expect(allText(rejected)).toContain(`${param}: Too big: expected number to be <=${cap}`);
+    }
+    expect(hn.fetchItem).not.toHaveBeenCalled();
+
+    const served = okStructured(
+      await runToolContract(strict, { itemId: 1, depth: 10, maxComments: 200 }),
+    );
+    expect(commentIds(served)).toEqual([1000, 1001, 1002]);
+    expect(served).not.toHaveProperty('notice');
   });
 });
 
@@ -1719,11 +1974,186 @@ describe('hn_get_thread — root relationships and state', () => {
       { id: 126811, text: '[flagged]', score: 1, dead: true },
     ]);
     expect(sc.failedIds).toEqual([126812]);
-    expect(sc.notice).toMatch(/Could not fetch 1 poll option \(id 126812\)/);
+    /** Deleted and dead options are kept, so neither counts as omitted. */
+    expect(sc.notice).toBe('Could not fetch 1 poll option (id 126812). Call again to retry.');
     const text = allText(result);
     expect(text).toContain('id:126810 | [deleted]');
-    expect(text).toContain('id:126811 | [dead] | 1 pts: [flagged]');
+    expect(text).toContain('id:126811 | [dead] | 1 pts: \\[flagged\\]');
     expect(text).toContain('**Failed to load:** 126812');
+  });
+
+  it.each<[string, number[], Record<string, unknown>, string]>([
+    ['a terminal page', [43], {}, ''],
+    [
+      'a page with nextCursor',
+      [43, 44, 45],
+      { maxComments: 1 },
+      ' Stopped at maxComments 1. Pass nextCursor as cursor, with the same itemId, to continue.',
+    ],
+  ])(
+    'counts a missing reply and a missing option on %s, on both surfaces',
+    async (_label, kids, input, stopped) => {
+      serveItems({
+        40: { id: 40, type: 'poll', by: 'pg', title: 'Poll', parts: [41, 42], kids },
+        41: { ...option(41, 'Yes', 3), poll: 40 },
+        42: null,
+        43: null,
+        44: comment(44, 40),
+        45: comment(45, 40),
+      });
+
+      const result = await callStubbed({ itemId: 40, ...input });
+      const sc = okStructured(result);
+
+      expect(sc.item).toMatchObject({
+        childCount: kids.length,
+        parts: [41, 42],
+        options: [{ id: 41, text: 'Yes', score: 3 }],
+      });
+      expect(commentIds(sc)).toEqual(stopped ? [44] : []);
+      expect(sc).not.toHaveProperty('failedIds');
+      const notice = `0 deleted, 0 dead, 1 missing — omitted from this view. 1 of the 2 options in this poll is omitted: 1 missing.${stopped}`;
+      expect(sc.notice).toBe(notice);
+      expect(allText(result)).toContain(notice);
+
+      if (!stopped) {
+        expect(sc).not.toHaveProperty('nextCursor');
+        return;
+      }
+      /** The cursor carries what is unread; the missing 43 is settled. */
+      expect(decodeThreadCursor(sc.nextCursor as string, 10)?.frontier).toEqual([
+        { id: 45, level: 0, parentId: 40 },
+      ]);
+    },
+  );
+
+  it('orders the omitted counts before the failures, keeping a failed option out of the option count', async () => {
+    serveItems({
+      40: { id: 40, type: 'poll', by: 'pg', title: 'P', parts: [41, 42, 44], kids: [45, 46, 47] },
+      41: { ...option(41, 'Yes', 3), poll: 40 },
+      42: null,
+      44: httpStatus(500),
+      45: null,
+      46: httpStatus(500),
+      47: { id: 47, type: 'comment', deleted: true, parent: 40 },
+    });
+
+    const result = await callStubbed({ itemId: 40 });
+    const sc = okStructured(result);
+
+    expect(sc.failedIds).toEqual([46, 44]);
+    const notice =
+      '1 deleted, 0 dead, 1 missing — omitted from this view. 1 of the 3 options in this poll is omitted: 1 missing. Could not fetch 1 comment (id 46); its replies were not reached either. Call again to retry, or pass an id as itemId to fetch that comment and its replies. Could not fetch 1 poll option (id 44). Call again to retry.';
+    expect(sc.notice).toBe(notice);
+    expect(allText(result)).toContain(notice);
+  });
+
+  it('counts the options of a poll that has lost every one, at depth 0', async () => {
+    serveItems({
+      40: { id: 40, type: 'poll', by: 'pg', title: 'Poll', parts: [41, 42] },
+      41: null,
+      42: null,
+    });
+
+    const sc = okStructured(await callStubbed({ itemId: 40, depth: 0 }));
+
+    expect(sc.item).toMatchObject({ parts: [41, 42] });
+    expect(sc.item).not.toHaveProperty('options');
+    expect(sc.notice).toBe('2 of the 2 options in this poll are omitted: 2 missing.');
+  });
+
+  describe('a rate-limited poll option', () => {
+    const LIMITED = httpStatus(429, { 'Retry-After': '120' });
+    const wait =
+      'The HN API is rate-limiting this server: wait 120 seconds before retrying. Call again to retry.';
+
+    it.each<[string, number[] | undefined, number, string]>([
+      ['a poll with no replies', undefined, 3, ''],
+      [
+        'a poll with replies at depth 0',
+        [61],
+        0,
+        ' The depth limit (0) left replies unread. Raise depth (max 10) to read them.',
+      ],
+    ])('names the wait before the retry for %s', async (_label, kids, depth, after) => {
+      serveItems({
+        40: { id: 40, type: 'poll', by: 'pg', title: 'Poll', parts: [1, 51], kids },
+        1: { ...option(1, 'Yes', 3), poll: 40 },
+        51: LIMITED,
+      });
+
+      const result = await callStubbed({ itemId: 40, depth });
+      const sc = okStructured(result);
+
+      expect((sc.item as { options: unknown[] }).options).toEqual([
+        { id: 1, text: 'Yes', score: 3 },
+      ]);
+      expect(sc.failedIds).toEqual([51]);
+      expect(sc).not.toHaveProperty('nextCursor');
+      const notice = `Could not fetch 1 poll option (id 51). ${wait}${after}`;
+      expect(sc.notice).toBe(notice);
+      expect(allText(result)).toContain(notice);
+    });
+
+    it('follows the missing-option count and names one wait for every failed option', async () => {
+      serveItems({
+        40: { id: 40, type: 'poll', by: 'pg', title: 'Poll', parts: [41, 42, 43, 44] },
+        41: { ...option(41, 'Yes', 3), poll: 40 },
+        42: null,
+        43: httpStatus(500),
+        44: LIMITED,
+      });
+
+      const sc = okStructured(await callStubbed({ itemId: 40 }));
+
+      expect(sc.failedIds).toEqual([43, 44]);
+      expect(sc.notice).toBe(
+        `1 of the 4 options in this poll is omitted: 1 missing. Could not fetch 2 poll options (ids 43, 44). ${wait}`,
+      );
+    });
+
+    it('leaves the wait to the stop sentence when replies are left to read, and the cursor retries the option', async () => {
+      const poll40 = { id: 40, type: 'poll', by: 'pg', title: 'Poll', parts: [1, 51], kids: [61] };
+      const items = {
+        40: poll40,
+        1: { ...option(1, 'Yes', 3), poll: 40 },
+        51: { ...option(51, 'No', 2), poll: 40 },
+        61: comment(61, 40),
+      };
+      serveItems({ ...items, 51: LIMITED });
+
+      const result = await callStubbed({ itemId: 40 });
+      const sc = okStructured(result);
+
+      expect(sc).toMatchObject({ failedIds: [51], truncationReason: 'rate_limited' });
+      const notice =
+        'Could not fetch 1 poll option (id 51). Continuing with nextCursor retries it. Stopped early: the HN API is rate-limiting this server. Wait 120 seconds, then pass nextCursor as cursor, with the same itemId, to resume; comments that failed to load are retried first.';
+      expect(sc.notice).toBe(notice);
+      expect(allText(result)).toContain(notice);
+
+      serveItems(items);
+      const next = okStructured(await callStubbed({ itemId: 40, cursor: sc.nextCursor }));
+
+      expect((next.item as { options: unknown[] }).options).toHaveLength(2);
+      expect(commentIds(next)).toEqual([61]);
+      expect(next).not.toHaveProperty('notice');
+    });
+
+    it('sends a failed option to the cursor when a rate-limited reply is what stopped the thread', async () => {
+      serveItems({
+        40: { id: 40, type: 'poll', by: 'pg', title: 'Poll', parts: [51, 52], kids: [61] },
+        51: httpStatus(500),
+        52: httpStatus(500),
+        61: LIMITED,
+      });
+
+      const sc = okStructured(await callStubbed({ itemId: 40 }));
+
+      expect(sc.failedIds).toEqual([61, 51, 52]);
+      expect(sc.notice).toBe(
+        'Could not fetch 1 comment (id 61); its replies were not reached either. nextCursor carries it, so continuing retries it; or pass an id as itemId to fetch that comment and its replies. Could not fetch 2 poll options (ids 51, 52). Continuing with nextCursor retries them. Stopped early: the HN API is rate-limiting this server. Wait 120 seconds, then pass nextCursor as cursor, with the same itemId, to resume; comments that failed to load are retried first.',
+      );
+    });
   });
 
   it('names the parent poll on a poll-option root', async () => {
@@ -2093,29 +2523,67 @@ describe('hn_get_thread — resumable traversal', () => {
     expect(next.comments).toEqual([]);
     expect(next).not.toHaveProperty('truncated');
     expect(next).not.toHaveProperty('nextCursor');
-    expect(next.notice).toMatch(/1 deleted/);
+    expect(next.notice).toBe('1 deleted, 0 dead, 1 missing — omitted from this view.');
   });
 
-  it('says the thread is read to the end when a cursor page finds nothing left at all', async () => {
-    const tree = storyTree({ 1: [10, 11] }, {}, { descendants: 2 });
-    serveItems(tree);
-    const first = okStructured(await callStubbed({ itemId: 1, depth: 1, maxComments: 1 }));
+  it.each<[string, unknown, string]>([
+    ['deleted', { id: 11, type: 'comment', deleted: true, parent: 1 }, '1 deleted, 0 dead'],
+    ['missing', null, '0 deleted, 0 dead, 1 missing'],
+  ])(
+    'carries the count alone on a cursor page whose every remaining reply is %s',
+    async (_label, remaining, counts) => {
+      const tree = storyTree({ 1: [10, 11] }, {}, { descendants: 2 });
+      serveItems(tree);
+      const first = okStructured(await callStubbed({ itemId: 1, depth: 1, maxComments: 1 }));
 
-    serveItems({ ...tree, 11: null });
-    const result = await callStubbed({
-      itemId: 1,
-      depth: 1,
-      maxComments: 1,
-      cursor: first.nextCursor,
-    });
-    const next = okStructured(result);
+      serveItems({ ...tree, 11: remaining });
+      const result = await callStubbed({
+        itemId: 1,
+        depth: 1,
+        maxComments: 1,
+        cursor: first.nextCursor,
+      });
+      const next = okStructured(result);
 
-    expect(next.comments).toEqual([]);
-    expect(next).not.toHaveProperty('truncated');
-    expect(next.notice).toBe(
-      'No comments remain past this cursor; the thread has been read to the end.',
+      expect(next.comments).toEqual([]);
+      for (const key of ['truncated', 'nextCursor', 'failedIds']) {
+        expect(next).not.toHaveProperty(key);
+      }
+      const notice = `${counts} — omitted from this view.`;
+      expect(next.notice).toBe(notice);
+      expect(allText(result)).toContain(notice);
+    },
+  );
+
+  it('counts each missing reply once, on the page that reaches it, at every level and below a dead comment', async () => {
+    /** Missing: 11 at the top, 21 below live 10, and 31 below dead 20. */
+    serveItems(
+      storyTree(
+        { 1: [10, 11, 12], 10: [20, 21], 20: [30, 31] },
+        {
+          11: null,
+          20: { id: 20, type: 'comment', dead: true, parent: 10, kids: [30, 31] },
+          21: null,
+          31: null,
+        },
+        { descendants: 3 },
+      ),
     );
-    expect(allText(result)).toContain(next.notice as string);
+
+    const [uncut] = await readAll({ itemId: 1, depth: 3 });
+    expect(commentIds(uncut!)).toEqual([10, 12, 30]);
+    expect(uncut).not.toHaveProperty('failedIds');
+    expect(uncut!.notice).toBe('0 deleted, 1 dead, 3 missing — omitted from this view.');
+
+    const pages = await readAll({ itemId: 1, depth: 3, maxComments: 1 });
+    expect(pages.map(commentIds)).toEqual([[10], [12], [30], []]);
+    const resume = 'Pass nextCursor as cursor, with the same itemId, to continue.';
+    expect(pages.map((page) => page.notice)).toEqual([
+      `Stopped at maxComments 1 with 1/3 comments loaded. ${resume}`,
+      `0 deleted, 0 dead, 1 missing — omitted from this view. Stopped at maxComments 1 with 2/3 comments loaded. ${resume}`,
+      `0 deleted, 1 dead, 1 missing — omitted from this view. Stopped at maxComments 1 with 3/3 comments loaded. ${resume}`,
+      '0 deleted, 0 dead, 1 missing — omitted from this view.',
+    ]);
   });
 
   it('rejects a cursor passed with a different itemId as invalid_cursor', async () => {
@@ -2697,6 +3165,23 @@ describe('hn_get_thread — replies below dead and deleted comments', () => {
       );
       expect(allText(page)).toContain(first.notice as string);
 
+      /** A cursor keeps the depth it was issued with, so on its page a larger depth works only without it. */
+      serveItems(
+        storyTree({ 1: [115, ...run.ids, 116, 117], ...run.kidsOf }, run.overrides, {
+          descendants: 18,
+        }),
+      );
+      const { nextCursor } = okStructured(
+        await callStubbed({ itemId: 1, depth: 1, maxComments: 1 }),
+      );
+      const second = okStructured(
+        await callStubbed({ itemId: 1, depth: 1, maxComments: 1, cursor: nextCursor }),
+      );
+      expect(commentIds(second)).toEqual([116]);
+      expect(second.notice).toBe(
+        `${dropped} Stopped at maxComments 1 with 2/18 comments loaded. ${resume} 15 omitted comments ${named} have replies below the depth limit, which nextCursor does not reach; pass an id as itemId to read that comment's subtree, or raise depth (max 10) without cursor to read them all.`,
+      );
+
       /** One level deeper reaches every reply, the five the list left unnamed among them. */
       const deeper = okStructured(await callStubbed({ itemId: 1, depth: 2 }));
       expect(commentIds(deeper)).toEqual([115, 116, 117, ...run.ids.map((id) => id + 100)]);
@@ -2771,7 +3256,7 @@ describe('hn_get_thread — replies below dead and deleted comments', () => {
       expect(pages[2]).toMatchObject({ truncated: true, truncationReason: 'depth' });
       expect(pages[2]).not.toHaveProperty('nextCursor');
       expect(pages[2]!.notice).toBe(
-        'The depth limit (1) left replies unread with 5/6 comments loaded. Raise depth (max 10), or pass the id of a depth-0 comment with replies on an earlier page (shown there, or named as omitted) as itemId to read its subtree.',
+        'The depth limit (1) left replies unread with 5/6 comments loaded. Raise depth (max 10) without cursor, or pass the id of a depth-0 comment with replies on an earlier page (shown there, or named as omitted) as itemId to read its subtree.',
       );
       expect(allText(results[2]!)).toContain(pages[2]!.notice as string);
 
@@ -2796,7 +3281,7 @@ describe('hn_get_thread — replies below dead and deleted comments', () => {
       );
       expect(tree(last)).toEqual([[12, 0, 1]]);
       expect(last.notice).toBe(
-        'The depth limit (1) left replies unread with 2/4 comments loaded. Raise depth (max 10), or pass the id of a depth-0 comment that shows replies as itemId to read its subtree.',
+        'The depth limit (1) left replies unread with 2/4 comments loaded. Raise depth (max 10) without cursor, or pass the id of a depth-0 comment that shows replies as itemId to read its subtree.',
       );
     });
 
@@ -2941,6 +3426,22 @@ describe('hn_get_thread — replies below dead and deleted comments', () => {
     expect(getThread.input.shape.depth.description).toMatch(
       /a comment from the deepest level returned, or one notice names, as itemId/,
     );
+  });
+
+  it('describes notice as covering a story that did not load, missing items, and the rate-limit wait, and the fields as pointing to it', () => {
+    const { options, storyTitle, storyUrl } = getThread.output.shape.item.shape;
+    const notice = getThread.enrichment?.notice.description;
+
+    expect(notice).toMatch(/why its title and link did not load/);
+    expect(notice).toMatch(/deleted, dead, and missing comments dropped and of the poll options/);
+    expect(notice).toMatch(/how long to wait first when the HN API rate-limited any/);
+    expect(notice).toMatch(/whether maxComments or depth was served at its per-call cap/);
+    expect(options.description).toMatch(/notice counts the ones HN has no record of/);
+    for (const field of [storyTitle, storyUrl]) {
+      expect(field.description).toMatch(
+        /could not be loaded or HN has no record of it \(notice says which\)/,
+      );
+    }
   });
 });
 
@@ -3681,11 +4182,13 @@ describe('hn_get_thread — the story a comment root belongs to', () => {
       'storyUrl',
     ]);
     expect(sc).not.toHaveProperty('notice');
-    expect(allText(result).split('\n').slice(0, 4)).toEqual([
+    expect(allText(result).split('\n').slice(0, 6)).toEqual([
       '## Comment by dirck-norman',
-      'id:50483709 | type:comment | parent:50482252 | story:"Jensen Huang resigns"#50467087 | by dirck-norman | 2026-11-13 (t:1794578892)',
-      huangUrl,
+      'id:50483709 | type:comment | parent:50482252 | story:"Jensen Huang resigns"#50467087 | by dirck-norman | 0 replies | 2026-11-13 (t:1794578892)',
+      `[story link](<${huangUrl}>)`,
+      '> ```',
       '> c50483709',
+      '> ```',
     ]);
   });
 
@@ -3709,9 +4212,11 @@ describe('hn_get_thread — the story a comment root belongs to', () => {
       storyTitle: 'Ask HN: Who is hiring? (November 2026)',
     });
     expect(sc.item).not.toHaveProperty('storyUrl');
-    expect(allText(result).split('\n').slice(1, 3)).toEqual([
-      'id:50349000 | type:comment | parent:50338728 | story:"Ask HN: Who is hiring? (November 2026)"#50338728 | by r',
+    expect(allText(result).split('\n').slice(1, 5)).toEqual([
+      'id:50349000 | type:comment | parent:50338728 | story:"Ask HN: Who is hiring? (November 2026)"#50338728 | by r | 0 replies',
+      '> ```',
       '> c50349000',
+      '> ```',
     ]);
   });
 
@@ -3766,7 +4271,7 @@ describe('hn_get_thread — the story a comment root belongs to', () => {
     for (const result of [firstResult, nextResult]) {
       expect(allText(result).split('\n').slice(1, 3)).toEqual([
         'id:20 | type:comment | parent:10 | story:"Linked & \\"quoted\\""#1 | by r | 2 replies',
-        'https://example.test/a',
+        '[story link](<https://example.test/a>)',
       ]);
     }
   });
@@ -3809,8 +4314,25 @@ describe('hn_get_thread — the story a comment root belongs to', () => {
     expect(opIds(sc)).toEqual([31]);
   });
 
-  it.each<[string, unknown, string[], number | undefined]>([
-    ['HN has no record of it', null, ['/item/20.json', '/item/1.json', '/item/31.json'], 0],
+  const noRecord = 'HN has no record of story 1, so storyTitle and storyUrl are absent.';
+  const notLoaded = 'The title and link of story 1 could not be loaded';
+  const fetchStory = `${notLoaded}; call hn_get_thread with itemId: 1, depth: 0 to fetch them.`;
+
+  it.each<[string, unknown, string[], number | undefined, string]>([
+    [
+      'HN has no record of it',
+      null,
+      ['/item/20.json', '/item/1.json', '/item/31.json'],
+      0,
+      noRecord,
+    ],
+    [
+      'it answers 400',
+      httpStatus(400),
+      ['/item/20.json', '/item/1.json', '/item/31.json'],
+      0,
+      fetchStory,
+    ],
     [
       'it answers 500 on every attempt',
       httpStatus(500),
@@ -3823,22 +4345,18 @@ describe('hn_get_thread — the story a comment root belongs to', () => {
         '/item/31.json',
       ],
       undefined,
+      fetchStory,
     ],
     [
       'it hangs past the lookup’s 20 seconds',
       stall(Number.POSITIVE_INFINITY),
       ['/item/20.json', '/item/1.json', '/item/1.json', '/item/31.json'],
       20_000,
-    ],
-    [
-      'it is deleted',
-      { id: 1, type: 'story', deleted: true },
-      ['/item/20.json', '/item/1.json', '/item/31.json'],
-      0,
+      fetchStory,
     ],
   ])(
-    'leaves the title and link out of a continuation page, with no notice, when the story %s',
-    async (_label, route, paths, settledAt) => {
+    'says why a continuation page has no story title or link when %s, on both surfaces',
+    async (_label, route, paths, settledAt, notice) => {
       const { requested } = serveItems({ ...linkedThread, 1: route });
 
       const { result, settledAfter } = await timedCall({
@@ -3856,14 +4374,103 @@ describe('hn_get_thread — the story a comment root belongs to', () => {
       expect(sc.item).not.toHaveProperty('storyUrl');
       expect(commentIds(sc)).toEqual([31]);
       expect(opIds(sc)).toEqual([31]);
-      for (const key of ['notice', 'failedIds', 'truncated', 'nextCursor']) {
+      expect(sc.notice).toBe(notice);
+      for (const key of ['failedIds', 'truncated', 'nextCursor']) {
         expect(sc).not.toHaveProperty(key);
       }
       const text = allText(result);
       expect(text).toMatch(/\| parent:10 \| story:1 \| by r \|/);
+      expect(text).toContain(notice);
       expect(text).not.toContain('example.test');
     },
   );
+
+  it.each<[string, Record<string, unknown>, string | undefined]>([
+    ['is deleted', { id: 1, type: 'story', deleted: true }, undefined],
+    ['has no title', { id: 1, type: 'story', by: 'op' }, undefined],
+    ['is a text post', { id: 1, type: 'story', by: 'op', title: 'Ask' }, 'Ask'],
+    ['is dead', { id: 1, type: 'story', by: 'op', title: 'Flagged', dead: true }, 'Flagged'],
+  ])(
+    'adds no notice to a continuation page whose story loads and %s',
+    async (_label, loaded, title) => {
+      serveItems({ ...linkedThread, 1: loaded });
+
+      const sc = okStructured(await callStubbed({ itemId: 20, depth: 1, cursor: ISSUED_CURSOR }));
+      const item = sc.item as Record<string, unknown>;
+
+      expect(item.storyId).toBe(1);
+      expect(item.storyTitle).toBe(title);
+      expect(item).not.toHaveProperty('storyUrl');
+      expect(commentIds(sc)).toEqual([31]);
+      expect(opIds(sc)).toEqual([31]);
+      expect(sc).not.toHaveProperty('notice');
+    },
+  );
+
+  it('serves the title and link the notice points to, at depth 0 and on the next cursor page', async () => {
+    const cursor = encodeThreadCursor({
+      itemId: 20,
+      depth: 1,
+      offset: 0,
+      depthCut: false,
+      frontier: [30, 31].map((id) => ({ id, level: 0, parentId: 20 })),
+      story: { id: 1, by: 'op' },
+    });
+    serveItems({ ...linkedThread, 1: httpStatus(400) });
+
+    const sc = okStructured(await callStubbed({ itemId: 20, depth: 1, maxComments: 1, cursor }));
+
+    expect(commentIds(sc)).toEqual([30]);
+    expect(sc.notice).toBe(
+      `${fetchStory} Stopped at maxComments 1. Pass nextCursor as cursor, with the same itemId, to continue.`,
+    );
+
+    serveItems(linkedThread);
+    const alone = okStructured(await callStubbed({ itemId: 1, depth: 0 }));
+    expect(alone.item).toMatchObject({
+      title: linkedStory.storyTitle,
+      url: linkedStory.storyUrl,
+    });
+    const next = okStructured(
+      await callStubbed({ itemId: 20, depth: 1, maxComments: 1, cursor: sc.nextCursor }),
+    );
+    expect(next.item).toMatchObject(linkedStory);
+    expect(next).not.toHaveProperty('notice');
+  });
+
+  it('puts an authorless story’s sentence, then the failed reload, then the missing reply', async () => {
+    const cursor = encodeThreadCursor({
+      itemId: 20,
+      depth: 1,
+      offset: 1,
+      depthCut: false,
+      frontier: [{ id: 31, level: 0, parentId: 20 }],
+      story: { id: 1 },
+    });
+    serveItems({ ...linkedThread, 1: httpStatus(400), 31: null });
+
+    const result = await callStubbed({ itemId: 20, depth: 1, cursor });
+    const sc = okStructured(result);
+
+    const notice = `The story this comment belongs to (id 1) has no author on record, so no reply is marked isOp. ${fetchStory} 0 deleted, 0 dead, 1 missing — omitted from this view.`;
+    expect(sc.notice).toBe(notice);
+    expect(allText(result)).toContain(notice);
+  });
+
+  it('offers no immediate story call when a rate-limited reply stops the page after the reload failed', async () => {
+    serveItems({
+      ...linkedThread,
+      1: httpStatus(400),
+      31: httpStatus(429, { 'Retry-After': '120' }),
+    });
+
+    const sc = okStructured(await callStubbed({ itemId: 20, depth: 1, cursor: ISSUED_CURSOR }));
+
+    expect(sc.failedIds).toEqual([31]);
+    expect(sc.notice).toBe(
+      `${notLoaded}. Could not fetch 1 comment (id 31); its replies were not reached either. nextCursor carries it, so continuing retries it; or pass an id as itemId to fetch that comment and its replies. Stopped early: the HN API is rate-limiting this server. Wait 120 seconds, then pass nextCursor as cursor, with the same itemId, to resume; comments that failed to load are retried first.`,
+    );
+  });
 
   it('counts a continuation page’s 20 seconds for the story from the start of the call, so a slow root leaves it less', async () => {
     serveItems({
@@ -3888,6 +4495,7 @@ describe('hn_get_thread — the story a comment root belongs to', () => {
     expect(sc.item).not.toHaveProperty('storyTitle');
     expect(commentIds(sc)).toEqual([31]);
     expect(opIds(sc)).toEqual([31]);
+    expect(sc.notice).toBe(fetchStory);
   });
 
   it('ends a continuation page on a 429 for the story as a 429 while finding it does, and the cursor reads on', async () => {
@@ -3896,7 +4504,8 @@ describe('hn_get_thread — the story a comment root belongs to', () => {
       1: httpStatus(429, { 'Retry-After': '120' }),
     });
 
-    const sc = okStructured(await callStubbed({ itemId: 20, depth: 1, cursor: ISSUED_CURSOR }));
+    const result = await callStubbed({ itemId: 20, depth: 1, cursor: ISSUED_CURSOR });
+    const sc = okStructured(result);
 
     expect(requested()).toEqual(['/item/20.json', '/item/1.json']);
     expect(sc.comments).toEqual([]);
@@ -3904,9 +4513,9 @@ describe('hn_get_thread — the story a comment root belongs to', () => {
     expect(sc).not.toHaveProperty('failedIds');
     expect(sc.item).toMatchObject({ storyId: 1 });
     expect(sc.item).not.toHaveProperty('storyTitle');
-    expect(sc.notice).toBe(
-      'Stopped early: the HN API is rate-limiting this server. Wait 120 seconds, then pass nextCursor as cursor, with the same itemId, to resume; comments that failed to load are retried first.',
-    );
+    const notice = `${notLoaded}. Stopped early: the HN API is rate-limiting this server. Wait 120 seconds, then pass nextCursor as cursor, with the same itemId, to resume; comments that failed to load are retried first.`;
+    expect(sc.notice).toBe(notice);
+    expect(allText(result)).toContain(notice);
     expect(sc.nextCursor).toBe(ISSUED_CURSOR);
 
     serveItems(linkedThread);

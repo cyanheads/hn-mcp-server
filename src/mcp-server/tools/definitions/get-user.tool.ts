@@ -5,8 +5,9 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { escapeInline, quoteBody } from '@/mcp-server/tools/markdown-escape.js';
-import { servedAtCap } from '@/mcp-server/tools/served-at-cap.js';
+import { clampSize, sizeInput } from '@/mcp-server/tools/size-input.js';
 import { firebaseUsernameInput } from '@/mcp-server/tools/username-input.js';
 import {
   CALL_BUDGET_MS,
@@ -14,16 +15,14 @@ import {
   getHnService,
   normalizeUrl,
   omittedSentence,
+  rateLimitSentence,
   settlePage,
   stripHtml,
   timeBudgetCutSentence,
 } from '@/services/hn/hn-service.js';
 
-/** Most submissions one call resolves; a larger `submissionCount` is served at this cap. */
+/** Most submissions one call resolves, each its own HN API request inside the call's time budget. */
 const SUBMISSION_COUNT_CAP = 50;
-
-/** Largest `submissionCount` accepted; anything above it is rejected. */
-const SUBMISSION_COUNT_CEILING = 1000;
 
 const userOutput = z.object({
   user: z
@@ -75,10 +74,11 @@ function formatUser(result: UserOutput) {
   const { user } = result;
   const joined = `${new Date(user.created * 1000).toLocaleDateString('en-US', {
     month: 'short',
+    timeZone: 'UTC',
     year: 'numeric',
   })} (t:${user.created})`;
   const lines: string[] = [
-    `## ${user.id}`,
+    `## ${escapeInline(user.id)}`,
     `**Karma:** ${user.karma} | **Joined:** ${joined} | **Total submissions:** ${user.totalSubmissions}`,
   ];
 
@@ -103,7 +103,7 @@ function formatUser(result: UserOutput) {
         .filter(Boolean)
         .join(' | ');
       lines.push(`- **${title}** — ${meta}`);
-      if (s.url) lines.push(`  ${s.url}`);
+      if (s.url) lines.push(`  ${markdownLink('link', s.url)}`);
       if (s.text) lines.push(quoteBody(s.text, '  '));
       // A blank line ends the quote before the next submission.
       if (s.text && i < result.submissions.length - 1) lines.push('');
@@ -169,8 +169,7 @@ export const getUser = tool('hn_get_user', {
       reason: 'upstream_no_response',
       code: JsonRpcErrorCode.Timeout,
       when: `Every submission in the window failed, none with HTTP 429, and no answer from the HN API was the most common failure — timed out after retries, could not connect, or ran past this call's ${CALL_BUDGET_MS / 1000}-second time budget.`,
-      recovery:
-        'Retry the same call after a short delay; when the time budget cut any of the submissions, pass a smaller submissionCount so fewer share it.',
+      recovery: `Retry the same call after a short delay; when the time budget cut any of the submissions, pass a smaller submissionCount (a call fetches at most ${SUBMISSION_COUNT_CAP}) so fewer share it.`,
       retryable: true,
       thrownBy: 'service',
     },
@@ -194,15 +193,13 @@ export const getUser = tool('hn_get_user', {
       .describe(
         "Resolve the user's most recent submissions into full items. Without this, only the submission count is available.",
       ),
-    submissionCount: z
-      .number()
-      .int()
-      .min(1)
-      .max(SUBMISSION_COUNT_CEILING)
-      .default(10)
-      .describe(
-        `Page size — how many submissions to resolve per call, at most ${SUBMISSION_COUNT_CAP} per call. A larger value is served at ${SUBMISSION_COUNT_CAP}, and the notice names the submissionOffset for the next page. Only used when includeSubmissions is true.`,
-      ),
+    submissionCount: sizeInput({
+      cap: SUBMISSION_COUNT_CAP,
+      min: 1,
+      default: 10,
+      describe: (clamping) =>
+        `Page size — how many submissions to resolve per call, at most ${SUBMISSION_COUNT_CAP} per call.${clamping ? ` A larger value is served at ${SUBMISSION_COUNT_CAP}, and the notice names the submissionOffset for the next page.` : ''} Only used when includeSubmissions is true.`,
+    }),
     submissionOffset: z
       .number()
       .int()
@@ -239,7 +236,7 @@ export const getUser = tool('hn_get_user', {
       .string()
       .optional()
       .describe(
-        `Pagination context — which window of the history this page covers and the submissionOffset to send next, how many submissions in the window were omitted as deleted, dead, or missing, by kind, on every page that drops any, the submission IDs that failed to load and how to retry them, or a warning that the offset is past the end — noting when submissionCount was served at its per-call cap or the call's ${CALL_BUDGET_MS / 1000}-second time budget cut the failed fetches. Absent when the page reaches the end of the history with every submission in its window live and loaded, or when no submissions were resolved.`,
+        `Pagination context — which window of the history this page covers and the submissionOffset to send next, how many submissions in the window were omitted as deleted, dead, or missing, by kind, on every page that drops any, the submission IDs that failed to load and how to retry them, with how long to wait first when the HN API rate-limited any, or a warning that the offset is past the end — noting when submissionCount was served at its per-call cap or the call's ${CALL_BUDGET_MS / 1000}-second time budget cut the failed fetches. Absent when the page reaches the end of the history with every submission in its window live and loaded and submissionCount not above the cap, or when no submissions were resolved.`,
       ),
   },
   enrichmentTrailer: {
@@ -266,17 +263,23 @@ export const getUser = tool('hn_get_user', {
     };
 
     const offset = input.submissionOffset;
-    const submissionCount = Math.min(input.submissionCount, SUBMISSION_COUNT_CAP);
+    /** With no submissions to resolve, submissionCount sizes nothing: the call ignores it rather than clamping it. */
+    if (!input.includeSubmissions || !user.submitted?.length) {
+      ctx.log.info('Fetched user', { username: input.username, offset });
+      return { user: profile };
+    }
+
+    const { served: submissionCount, sentence: overCap } = clampSize(ctx, {
+      tool: 'hn_get_user',
+      param: 'submissionCount',
+      requested: input.submissionCount,
+      cap: SUBMISSION_COUNT_CAP,
+    });
     const pageEnd = offset + submissionCount;
+    const slots = await hn.fetchItems(user.submitted.slice(offset, pageEnd), ctx, deadline);
+    const page = settlePage(slots);
 
-    const windowIds =
-      input.includeSubmissions && user.submitted?.length
-        ? user.submitted.slice(offset, pageEnd)
-        : undefined;
-    const slots = windowIds ? await hn.fetchItems(windowIds, ctx, deadline) : undefined;
-    const page = slots ? settlePage(slots) : undefined;
-
-    const submissions: Submission[] | undefined = page?.items.map((item) => ({
+    const submissions: Submission[] = page.items.map((item) => ({
       id: item.id,
       type: item.type,
       ...(item.parent != null && { parent: item.parent }),
@@ -292,11 +295,9 @@ export const getUser = tool('hn_get_user', {
     ctx.log.info('Fetched user', {
       username: input.username,
       offset,
-      submissions: submissions?.length,
-      failed: page?.failedIds.length,
+      submissions: submissions.length,
+      failed: page.failedIds.length,
     });
-
-    if (!(page && slots && submissions)) return { user: profile, submissions };
 
     const total = profile.totalSubmissions;
     const { failedIds } = page;
@@ -305,7 +306,7 @@ export const getUser = tool('hn_get_user', {
 
     const failureMessage =
       failedIds.length > 0
-        ? `Could not fetch ${failedIds.length} of ${slots.length} submissions in this window (id${failedIds.length === 1 ? '' : 's'} ${failedIds.join(', ')}).${timeBudgetCutSentence(slots)} Retry with submissionOffset: ${offset}, or pass an id as itemId to hn_get_thread to fetch that item alone.`
+        ? `Could not fetch ${failedIds.length} of ${slots.length} submissions in this window (id${failedIds.length === 1 ? '' : 's'} ${failedIds.join(', ')}).${timeBudgetCutSentence(slots)}${rateLimitSentence(slots)} Retry with submissionOffset: ${offset}, or pass an id as itemId to hn_get_thread to fetch that item alone.`
         : undefined;
     const omittedMessage = omittedSentence(
       page.omitted,
@@ -319,13 +320,13 @@ export const getUser = tool('hn_get_user', {
       offset >= total
         ? [
             `submissionOffset ${offset} is past the end of ${total.toLocaleString()} submissions. Valid offsets are 0 to ${total - 1}.`,
+            overCap,
           ]
         : morePages
           ? [
               `Showing ${shown} live item${shown === 1 ? '' : 's'} from positions ${(offset + 1).toLocaleString()}–${pageEnd.toLocaleString()} of ${total.toLocaleString()} submissions.`,
               omittedMessage,
-              input.submissionCount > SUBMISSION_COUNT_CAP &&
-                servedAtCap('submissionCount', input.submissionCount, SUBMISSION_COUNT_CAP),
+              overCap,
               failureMessage,
               `Set submissionOffset to ${pageEnd} for the next page.`,
             ]
@@ -334,6 +335,7 @@ export const getUser = tool('hn_get_user', {
                 !failureMessage &&
                 `No live submissions in this window (submissionOffset:${offset}, total:${total}).`,
               omittedMessage,
+              overCap,
               failureMessage,
             ];
     const notice = sentences.filter(Boolean).join(' ');
