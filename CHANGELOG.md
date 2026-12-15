@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.2](changelog/0.7.x/0.7.2.md) — 2026-12-15
+
+Text in content[] survives Markdown rendering, notices name missing items and rate-limit waits, oversized counts are served at the per-call cap instead of failing, and searches no longer fail on records with no author or creation time.
+
 ## [0.7.1](changelog/0.7.x/0.7.1.md) — 2026-12-13
 
 hn_search_content gains searchIn field filtering, the launch_hn tag, and a 1,000-hit count cap; hn_get_thread, hn_search_content, and hn_get_stories accept common inputAliases; hn_get_user rejects Firebase-forbidden username characters locally; opt-in usage reports wired on @cyanheads/mcp-ts-core ^0.13.27.
