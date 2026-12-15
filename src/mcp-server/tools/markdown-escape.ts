@@ -1,8 +1,10 @@
 /**
  * @fileoverview Encoders that place text the server did not author into
- * `content[]`, so a CommonMark parse reads each value back as
- * `structuredContent` carries it. A single-line field is escaped, a body sits in
- * a quoted code fence, and a URL goes through the framework's `markdownLink`.
+ * `content[]`, so a CommonMark parse keeps its Markdown and HTML characters as
+ * text. A single-line field is escaped, a body sits in a quoted code fence, and a
+ * URL goes through the framework's `markdownLink`. Whitespace can still differ
+ * from `structuredContent`: CR and CRLF read back as LF, a line break in a
+ * single-line field as a space, and some parsers drop a space that ends a title.
  * @module mcp-server/tools/markdown-escape
  */
 
