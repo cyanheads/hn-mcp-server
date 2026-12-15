@@ -4,7 +4,7 @@ All notable changes to this project. Each entry links to its full per-version fi
 
 ## [0.7.2](changelog/0.7.x/0.7.2.md) — 2026-12-15
 
-Text in content[] survives Markdown rendering, notices name missing items and rate-limit waits, oversized counts are served at the per-call cap instead of failing, and searches no longer fail on records with no author or creation time.
+Text in content[] keeps its Markdown and HTML characters when rendered, notices name missing items and rate-limit waits, oversized counts are served at the per-call cap instead of failing, and searches no longer fail on records with no author or creation time.
 
 ## [0.7.1](changelog/0.7.x/0.7.1.md) — 2026-12-13
 
