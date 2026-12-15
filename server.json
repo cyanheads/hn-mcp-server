@@ -29,6 +29,13 @@
           "default": "10"
         },
         {
+          "name": "HN_CLAMP_LIMITS",
+          "description": "Serve a count, submissionCount, maxComments, or depth above its per-call cap at the cap. Set false to reject it and advertise the cap as the maximum.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
           "name": "MCP_LOG_LEVEL",
           "description": "Sets the minimum log level for output (e.g., 'debug', 'info', 'warning').",
           "format": "string",
@@ -59,6 +66,13 @@
           "format": "string",
           "isRequired": false,
           "default": "10"
+        },
+        {
+          "name": "HN_CLAMP_LIMITS",
+          "description": "Serve a count, submissionCount, maxComments, or depth above its per-call cap at the cap. Set false to reject it and advertise the cap as the maximum.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
         },
         {
           "name": "MCP_HTTP_HOST",

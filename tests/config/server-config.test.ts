@@ -17,6 +17,7 @@ describe('getServerConfig', () => {
     vi.resetModules();
     process.env = { ...originalEnv };
     delete process.env.HN_CONCURRENCY_LIMIT;
+    delete process.env.HN_CLAMP_LIMITS;
   });
 
   afterEach(() => {
@@ -89,5 +90,39 @@ describe('getServerConfig', () => {
     process.env.HN_CONCURRENCY_LIMIT = '51';
     const getServerConfig = await loadConfig();
     expect(() => getServerConfig()).toThrow(/HN_CONCURRENCY_LIMIT/);
+  });
+
+  it.each([
+    ['unset', undefined, true],
+    ['empty', '', true],
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: the literal placeholder a host forwards is the input under test
+    ['an unsubstituted host placeholder', '${user_config.HN_CLAMP_LIMITS}', true],
+    ['true', 'true', true],
+    ['1', '1', true],
+    ['false', 'false', false],
+    ['FALSE', 'FALSE', false],
+    ['0', '0', false],
+    ['off', 'off', false],
+  ])('reads HN_CLAMP_LIMITS %s', async (_label, value, clampLimits) => {
+    if (value !== undefined) process.env.HN_CLAMP_LIMITS = value;
+    const getServerConfig = await loadConfig();
+    expect(getServerConfig().clampLimits).toBe(clampLimits);
+  });
+
+  it('names HN_CLAMP_LIMITS when its value is not a boolean', async () => {
+    process.env.HN_CLAMP_LIMITS = 'maybe';
+    const getServerConfig = await loadConfig();
+    expect(() => getServerConfig()).toThrow(/HN_CLAMP_LIMITS/);
+  });
+
+  it('reports clamping on until the config is parsed, then as parsed, without parsing it itself', async () => {
+    process.env.HN_CLAMP_LIMITS = 'maybe';
+    const { clampsLimits, getServerConfig } = await import('@/config/server-config.js');
+    expect(clampsLimits()).toBe(true);
+
+    process.env.HN_CLAMP_LIMITS = 'false';
+    expect(clampsLimits()).toBe(true);
+    getServerConfig();
+    expect(clampsLimits()).toBe(false);
   });
 });

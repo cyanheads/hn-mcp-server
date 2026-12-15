@@ -25,6 +25,7 @@
         "MCP_AUTH_MODE": "none",
         "NODE_ENV": "production",
         "HN_CONCURRENCY_LIMIT": "${user_config.HN_CONCURRENCY_LIMIT}",
+        "HN_CLAMP_LIMITS": "${user_config.HN_CLAMP_LIMITS}",
         "MCP_LOG_LEVEL": "${user_config.MCP_LOG_LEVEL}"
       }
     }
@@ -43,6 +44,13 @@
       "type": "string",
       "required": false,
       "default": "10"
+    },
+    "HN_CLAMP_LIMITS": {
+      "title": "Clamp Limits",
+      "description": "Serve a count, submissionCount, maxComments, or depth above its per-call cap at the cap. Turn off to reject it and advertise the cap as the maximum.",
+      "type": "boolean",
+      "required": false,
+      "default": true
     },
     "MCP_LOG_LEVEL": {
       "title": "Log Level",
