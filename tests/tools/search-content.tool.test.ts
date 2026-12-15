@@ -3736,6 +3736,10 @@ describe('hn_search_content hit types', () => {
     expect(inputProperty('view').description).toContain(
       '(id, type, title, url, domain, author, points, numComments, createdAt, indexUpdatedAt, storyTitle, storyId, parentId, storyUrl, title highlight, matchedWords)',
     );
+    /** A poll option carries its index update time too, so its record holds more than one date. */
+    expect(inputProperty('tags').description).toContain(
+      'records with only an id, author, vote count, and dates',
+    );
   });
 
   it('declares type as an optional enum of the five item types, and describes job bodies as not searched', () => {
