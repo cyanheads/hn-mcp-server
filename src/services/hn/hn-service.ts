@@ -968,10 +968,10 @@ export class HnService {
    * `parsedQuery` out. A caller checks it for `""`: Algolia found no term in the
    * query, and the response is the filters' own result.
    *
-   * Each highlight value comes back with the numeric references Algolia decoded
-   * in it put back from the hit's own copy of the field
-   * ({@link restoreNumericReferences}), so it reads as that field with `<em>`
-   * markers added.
+   * Each highlight value that lines up with the hit's own copy of its field
+   * comes back with the numeric references Algolia decoded in it put back from
+   * that copy ({@link restoreNumericReferences}), so it reads as that field with
+   * `<em>` markers added. A value that does not line up stays as Algolia sent it.
    */
   async search(
     params: {

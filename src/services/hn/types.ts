@@ -57,8 +57,9 @@ export interface AlgoliaResponse {
 /**
  * Algolia per-field highlight metadata. The `value` is the field's text with
  * matched terms wrapped in `<em>…</em>` (default highlight markup) and its
- * numeric character references decoded, which `HnService.search` puts back from
- * the hit's own copy of the field.
+ * numeric character references decoded. `HnService.search` puts them back from
+ * the hit's own copy of the field when the value lines up with it; otherwise
+ * the value stays as Algolia sent it.
  */
 export interface AlgoliaHighlightValue {
   fullyHighlighted?: boolean;
