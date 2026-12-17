@@ -227,7 +227,8 @@ src/
       hn-service.ts                     # HN Firebase + Algolia API client
       types.ts                          # HN domain types
   mcp-server/
-    tools/markdown-escape.ts           # format() boundary: escape single-line values, fence bodies
+    tools/markdown-escape.ts           # format() boundary: escape single-line values, fence bodies, code-span notice values
+    tools/search-query.ts              # hn_search_content query rewrites (URL prefix, other spelling, paired quotes, glued hyphens), byte length, excluded terms
     tools/size-input.ts                # size inputs (count, submissionCount, maxComments, depth): schema, clamp, per-call-cap notice sentence
     tools/thread-cursor.ts             # hn_get_thread cursor codec: packed frontier, JSON format still decoded
     tools/username-input.ts            # shared input schema for an HN account name: username and author
