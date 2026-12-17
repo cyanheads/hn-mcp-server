@@ -1,0 +1,338 @@
+/**
+ * @fileoverview The `query` hn_search_content sends to Algolia, built from the
+ * caller's in a fixed order, with a record of every rewrite: classify the query
+ * as a URL alone or not, drop a URL's scheme and `www.`, spell a URL's
+ * non-ASCII characters or parentheses the other way as a suggestion to search
+ * too, send paired double quotation marks as `"`, drop a hyphen glued to
+ * punctuation, and measure the result in UTF-8 bytes. Each step reads
+ * characters as the earlier steps left them, which is how Algolia will receive
+ * them. Also reads the words and phrases Algolia excluded from the
+ * `parsedQuery` it returns.
+ * @module mcp-server/tools/search-query
+ */
+
+/** Algolia rejects a `query` longer than this many UTF-8 bytes. */
+export const QUERY_MAX_BYTES = 512;
+
+/** A hyphen dropped from the query, located in the query as passed in. */
+export interface DroppedHyphen {
+  /** The punctuation before the hyphen, the hyphen, and the run of letters, marks, and numbers after it, as passed in: `=-TLCGUpoD6c`. */
+  excerpt: string;
+  /** The hyphen's UTF-16 offset in the query as passed in. */
+  index: number;
+}
+
+/** The query Algolia receives and the rewrites that produced it. */
+export interface PreparedQuery {
+  /** UTF-8 length of `query`, the measure Algolia holds to {@link QUERY_MAX_BYTES}. */
+  bytes: number;
+  /** Hyphens dropped because punctuation precedes them and a letter, mark, or number follows, in query order. */
+  droppedHyphens: DroppedHyphen[];
+  /** The scheme and `www.` dropped from a URL alone, as passed in. */
+  droppedPrefix?: string;
+  /** Pairs of double quotation marks sent as `"`, counting a pair only when one of its marks changed. */
+  mappedQuotePairs: number;
+  /**
+   * A URL alone, prefix dropped, with the non-ASCII characters and parentheses
+   * after its host spelled the other way: decoded when it holds percent-escapes
+   * of them; else its non-ASCII characters encoded as UTF-8 with uppercase hex,
+   * and its parentheses too when it holds no non-ASCII character. Algolia
+   * indexes the two spellings as different words, and either may be the one a
+   * submission was stored under. Absent when nothing would change, when the
+   * URL holds an escape that is not UTF-8 or a lone surrogate, or when the
+   * spelling, prepared as a query, would be over {@link QUERY_MAX_BYTES}.
+   */
+  otherSpelling?: string;
+  /** The string Algolia receives. */
+  query: string;
+}
+
+/** A URL's scheme and `www.`, or a bare leading `www.`. Anchored, so it reads a fixed-length prefix at most. */
+const URL_PREFIX = /^(?:https?:\/\/(?:www\.)?|www\.)/i;
+
+/** The characters of a host: letters, marks, numbers, hyphens, and the dots between its labels. */
+const HOST_CHARS = /^[\p{L}\p{M}\p{N}.-]+$/u;
+
+/** Percent-escapes the other spelling decodes: parentheses, and runs of bytes from 0x80 up, which spell non-ASCII characters in UTF-8. */
+const ENCODED_TARGETS = /%2[89]|(?:%[89a-f][0-9a-f])+/gi;
+
+/** Every non-ASCII code point, which the other spelling encodes. */
+const NON_ASCII = /\P{ASCII}/gu;
+
+/** Parentheses, which the other spelling encodes only in a URL with no non-ASCII character. */
+const PARENTHESES = /[()]/g;
+
+/** Marks that open a pair: `"`, `“ „ ‟` (U+201C, U+201E, U+201F), `« »`, `⹂` (U+2E42), `〝` (U+301D), and `＂` (U+FF02). */
+const QUOTE_OPENERS = new Set('"“„‟«»⹂〝＂');
+
+/** Marks that close the pair the last opener began: `"`, `” “` (U+201D, U+201C), `» «`, `〞 〟` (U+301E, U+301F), and `＂` (U+FF02). */
+const QUOTE_CLOSERS = new Set('"”“»«〞〟＂');
+
+/** Punctuation, math and modifier symbols, and format characters: a hyphen after one is read as excluding the word that follows. */
+const SEPARATOR = /^[\p{P}\p{Sm}\p{Sk}\p{Cf}]$/u;
+
+/** Members of {@link SEPARATOR} that Algolia keeps in the word, or reads as a phrase quote, so a hyphen after them is no exclusion. */
+const NOT_SEPARATORS = new Set(`#'.+"-’`);
+
+/** What may follow a hyphen for it to exclude a word: a letter, mark, or number. */
+const WORD_CHAR = /^[\p{L}\p{M}\p{N}]$/u;
+
+const utf8Encoder = new TextEncoder();
+
+/** Non-fatal, and keeping a leading BOM, so a decode-encode round trip changes the bytes exactly when they are not UTF-8. */
+const utf8Decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+
+/**
+ * Turn the caller's `query` into the string Algolia receives, in this order:
+ * classify it as a URL alone (no whitespace, and starting with `http://`,
+ * `https://`, or `www.` in any case, or with a dotted host followed by `/`);
+ * drop a URL alone's scheme and `www.`, unless nothing would be left; build the
+ * URL alone's other spelling from that, kept only when searching it would pass
+ * the byte limit; outside a URL alone, send paired double quotation marks as
+ * `"`; in any query, drop each hyphen that follows punctuation and precedes a
+ * letter, mark, or number; then measure the bytes. Never throws.
+ */
+export function prepareQuery(typed: string): PreparedQuery {
+  const rewritten = rewrite(typed);
+  const respelled = rewritten.urlAlone ? respell(rewritten.unprefixed) : undefined;
+  const otherSpelling =
+    respelled != null && byteLength(rewrite(respelled).query) <= QUERY_MAX_BYTES
+      ? respelled
+      : undefined;
+  return {
+    query: rewritten.query,
+    bytes: byteLength(rewritten.query),
+    ...(rewritten.droppedPrefix != null && { droppedPrefix: rewritten.droppedPrefix }),
+    ...(otherSpelling != null && { otherSpelling }),
+    mappedQuotePairs: rewritten.mappedQuotePairs,
+    droppedHyphens: rewritten.droppedHyphens,
+  };
+}
+
+/**
+ * The words and phrases Algolia excluded, as its `parsedQuery` writes them: a
+ * word with a leading hyphen (`-rf`), or a quoted phrase or dotted host whose
+ * first character is a hyphen (`"-release notes"`, `"-ziglang . org"`), each
+ * once, in order. Algolia omits `parsedQuery` past its 1,000-hit ceiling, which
+ * says nothing about exclusions, so call this only on a value it returned.
+ */
+export function excludedTerms(parsedQuery: string): string[] {
+  const terms = new Set<string>();
+  let start = 0;
+  while (start < parsedQuery.length) {
+    if (parsedQuery.charAt(start) === ' ') {
+      start++;
+      continue;
+    }
+    const phrase = parsedQuery.charAt(start) === '"';
+    const stop = parsedQuery.indexOf(phrase ? '"' : ' ', start + 1);
+    const end = stop === -1 ? parsedQuery.length : stop + (phrase ? 1 : 0);
+    if (parsedQuery.charAt(phrase ? start + 1 : start) === '-') {
+      terms.add(parsedQuery.slice(start, end));
+    }
+    start = end;
+  }
+  return [...terms];
+}
+
+/**
+ * `typed` through every step but the other spelling: classified, its URL
+ * prefix dropped, its quotes mapped, its glued hyphens dropped. The other
+ * spelling goes through it too, to measure what searching it would send.
+ */
+function rewrite(typed: string) {
+  const urlAlone = !/\s/.test(typed) && (URL_PREFIX.test(typed) || startsWithDottedHost(typed));
+  const prefix = urlAlone ? URL_PREFIX.exec(typed)?.[0] : undefined;
+  const droppedPrefix = prefix != null && prefix.length < typed.length ? prefix : undefined;
+  const offset = droppedPrefix?.length ?? 0;
+  const unprefixed = typed.slice(offset);
+  const quoted = urlAlone ? { pairs: 0, text: unprefixed } : mapQuotePairs(unprefixed);
+  /** Quote mapping swaps single BMP code units for `"`, so offsets in its output are offsets in `unprefixed`. */
+  const { hyphens, text: query } = dropGluedHyphens(quoted.text);
+  return {
+    urlAlone,
+    unprefixed,
+    droppedPrefix,
+    query,
+    mappedQuotePairs: quoted.pairs,
+    droppedHyphens: hyphens.map(({ from, index, to }) => ({
+      excerpt: typed.slice(offset + from, offset + to),
+      index: offset + index,
+    })),
+  };
+}
+
+/** UTF-8 length; a lone surrogate counts 3, as the U+FFFD it is sent as. */
+function byteLength(text: string): number {
+  return utf8Encoder.encode(text).byteLength;
+}
+
+/** Whether `query` starts with two or more dot-separated host labels followed by `/`. */
+function startsWithDottedHost(query: string): boolean {
+  const slash = query.indexOf('/');
+  if (slash === -1) return false;
+  const host = query.slice(0, slash);
+  return (
+    HOST_CHARS.test(host) &&
+    host.includes('.') &&
+    !host.startsWith('.') &&
+    !host.endsWith('.') &&
+    !host.includes('..')
+  );
+}
+
+/**
+ * A URL with the non-ASCII characters and parentheses after its host spelled
+ * the other way, or undefined when that changes nothing or cannot be done.
+ * Other characters and escapes stay as typed: `encodeURI` would leave
+ * parentheses and re-encode `%`, and `decodeURI` would decode `%20` and `%27`.
+ */
+function respell(url: string): string | undefined {
+  const pathStart = url.search(/[/?#]/);
+  if (pathStart === -1) return;
+  const path = url.slice(pathStart);
+  if (!path.isWellFormed()) return;
+  const decoded = decodeTargets(path);
+  if (decoded == null) return;
+  const respelled = decoded === path ? encodeTargets(path) : decoded;
+  return respelled === path ? undefined : url.slice(0, pathStart) + respelled;
+}
+
+/**
+ * `path` with its non-ASCII characters percent-encoded and its parentheses
+ * left raw, the spelling a browser copies and most HN submissions hold. A path
+ * with no non-ASCII character gets its parentheses encoded instead, the only
+ * other spelling it has.
+ */
+function encodeTargets(path: string): string {
+  const encoded = path.replace(NON_ASCII, (char) => encodeURIComponent(char));
+  return encoded === path
+    ? path.replace(PARENTHESES, (paren) => (paren === '(' ? '%28' : '%29'))
+    : encoded;
+}
+
+/** `path` with its parenthesis and non-ASCII escapes decoded, or undefined when one spells bytes that are not UTF-8. */
+function decodeTargets(path: string): string | undefined {
+  let valid = true;
+  const decoded = path.replace(ENCODED_TARGETS, (escapes) => {
+    if (escapes === '%28') return '(';
+    if (escapes === '%29') return ')';
+    const text = decodeUtf8(escapes);
+    if (text == null) valid = false;
+    return text ?? escapes;
+  });
+  return valid ? decoded : undefined;
+}
+
+/** The text a run of `%XX` escapes spells, or undefined when its bytes are not UTF-8. */
+function decodeUtf8(escapes: string): string | undefined {
+  const bytes = new Uint8Array(escapes.length / 3);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = Number.parseInt(escapes.slice(i * 3 + 1, i * 3 + 3), 16);
+  }
+  const text = utf8Decoder.decode(bytes);
+  /** The decoder writes U+FFFD for bytes that are not UTF-8, so only valid UTF-8 survives the round trip byte for byte. */
+  const again = utf8Encoder.encode(text);
+  return again.length === bytes.length && again.every((byte, i) => byte === bytes[i])
+    ? text
+    : undefined;
+}
+
+/**
+ * `text` with each pair of double quotation marks sent as `"`: an opener, then
+ * the first closer after it. An opener with no closer after it, and a closer
+ * with no opener before it, stay as typed, as the inch marks in
+ * `27” monitor vs 32” monitor` do. When the straight quotes pair up, each
+ * straight pair is already a phrase Algolia reads and is skipped whole, so a
+ * typographic mark inside one stays as typed: `"27” monitor"` keeps its inch
+ * mark and its phrase.
+ */
+function mapQuotePairs(text: string): { pairs: number; text: string } {
+  const straightPairs = straightPairEnds(text);
+  const parts: string[] = [];
+  let copied = 0;
+  let open = -1;
+  let pairs = 0;
+  for (let i = 0; i < text.length; i++) {
+    const straightEnd = straightPairs.get(i);
+    if (straightEnd !== undefined) {
+      i = straightEnd;
+      continue;
+    }
+    const char = text.charAt(i);
+    if (open === -1) {
+      if (QUOTE_OPENERS.has(char)) open = i;
+      continue;
+    }
+    if (!QUOTE_CLOSERS.has(char)) continue;
+    if (text.charAt(open) !== '"' || char !== '"') {
+      parts.push(text.slice(copied, open), '"', text.slice(open + 1, i), '"');
+      copied = i + 1;
+      pairs++;
+    }
+    open = -1;
+  }
+  if (pairs === 0) return { pairs, text };
+  parts.push(text.slice(copied));
+  return { pairs, text: parts.join('') };
+}
+
+/**
+ * The offset of each straight `"` that opens a straight pair, mapped to the
+ * offset of the `"` that closes it — empty when the count of straight quotes is
+ * odd, since one of them is then unpaired and may pair with a typographic mark.
+ */
+function straightPairEnds(text: string): Map<number, number> {
+  const quotes: number[] = [];
+  for (let i = text.indexOf('"'); i !== -1; i = text.indexOf('"', i + 1)) quotes.push(i);
+  const ends = new Map<number, number>();
+  if (quotes.length % 2 !== 0) return ends;
+  for (let k = 0; k < quotes.length; k += 2) ends.set(quotes[k] as number, quotes[k + 1] as number);
+  return ends;
+}
+
+/**
+ * `text` without each hyphen that a {@link SEPARATOR} other than
+ * {@link NOT_SEPARATORS} precedes and a {@link WORD_CHAR} follows, which
+ * Algolia would read as excluding the word after it. A hyphen at the start or
+ * after whitespace is the documented exclusion and stays. Each dropped hyphen
+ * comes back with its offset and the span from its separator to the end of the
+ * word after it.
+ */
+function dropGluedHyphens(text: string): {
+  hyphens: { from: number; index: number; to: number }[];
+  text: string;
+} {
+  const hyphens: { from: number; index: number; to: number }[] = [];
+  const parts: string[] = [];
+  let copied = 0;
+  for (let index = text.indexOf('-', 1); index !== -1; index = text.indexOf('-', index + 1)) {
+    const before = codePointBefore(text, index);
+    if (!SEPARATOR.test(before) || NOT_SEPARATORS.has(before)) continue;
+    if (!WORD_CHAR.test(codePointAt(text, index + 1))) continue;
+    let to = index + 1;
+    for (let char = codePointAt(text, to); WORD_CHAR.test(char); char = codePointAt(text, to)) {
+      to += char.length;
+    }
+    hyphens.push({ from: index - before.length, index, to });
+    parts.push(text.slice(copied, index));
+    copied = index + 1;
+  }
+  if (hyphens.length === 0) return { hyphens, text };
+  parts.push(text.slice(copied));
+  return { hyphens, text: parts.join('') };
+}
+
+/** The code point starting at `index`, a lone surrogate as itself, or `''` past the end. */
+function codePointAt(text: string, index: number): string {
+  const codePoint = text.codePointAt(index);
+  return codePoint == null ? '' : String.fromCodePoint(codePoint);
+}
+
+/** The code point ending just before `index`, which is at least 1. */
+function codePointBefore(text: string, index: number): string {
+  const low = text.charCodeAt(index - 1);
+  const high = index >= 2 ? text.charCodeAt(index - 2) : 0;
+  const paired = low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff;
+  return text.slice(paired ? index - 2 : index - 1, index);
+}

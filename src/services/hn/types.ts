@@ -55,8 +55,10 @@ export interface AlgoliaResponse {
 }
 
 /**
- * Algolia per-field highlight metadata. The `value` is the original field text
- * with matched terms wrapped in `<em>…</em>` (default highlight markup).
+ * Algolia per-field highlight metadata. The `value` is the field's text with
+ * matched terms wrapped in `<em>…</em>` (default highlight markup) and its
+ * numeric character references decoded, which `HnService.search` puts back from
+ * the hit's own copy of the field.
  */
 export interface AlgoliaHighlightValue {
   fullyHighlighted?: boolean;

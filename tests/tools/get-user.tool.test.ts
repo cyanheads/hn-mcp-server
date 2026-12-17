@@ -1951,7 +1951,9 @@ describe('hn_get_user — whole submission text at every submissionCount', () =>
       'time',
       'descendants',
     ]);
-    expect(submission.text?.description).toBe('Body text (HTML stripped).');
+    expect(submission.text?.description).toBe(
+      'Body text, HTML stripped. Italics come back as `*…*`, indistinguishable from asterisks typed in the text.',
+    );
     expect(getUser.enrichment?.notice?.description).not.toMatch(/byte|cut text|cut short/i);
   });
 });

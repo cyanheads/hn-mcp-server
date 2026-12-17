@@ -160,7 +160,7 @@ export const getStories = tool('hn_get_stories', {
               .string()
               .optional()
               .describe(
-                'Body text for Ask HN / text posts. Use hn_get_thread for full discussion.',
+                'Body text for Ask HN / text posts, HTML stripped. Italics come back as `*…*`, indistinguishable from asterisks typed in the text. Use hn_get_thread for full discussion.',
               ),
           })
           .describe('A single story or job posting.'),
@@ -172,7 +172,9 @@ export const getStories = tool('hn_get_stories', {
   enrichment: {
     total: z
       .number()
-      .describe('Total items in the feed (up to 500 for top/new/best, 200 for ask/show/jobs).'),
+      .describe(
+        'Total items in the feed (up to 500 for top and new, up to 200 for best, ask, show, and jobs).',
+      ),
     offset: z.number().describe('Offset that was applied to this page.'),
     hasMore: z.boolean().describe('Whether more stories are available beyond this page.'),
     truncated: z

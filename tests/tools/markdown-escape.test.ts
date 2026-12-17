@@ -6,12 +6,14 @@
 import { markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { describe, expect, it } from 'vitest';
 import {
+  codeSpan,
   escapeHighlight,
   escapeInline,
   escapeLines,
   escapeQuoted,
   quoteBody,
 } from '@/mcp-server/tools/markdown-escape.js';
+import { readCodeSpans } from '../helpers/code-spans.js';
 import { expectLinearCpu } from '../helpers/cpu-time.js';
 
 describe('escapeInline', () => {
@@ -141,6 +143,57 @@ describe('escapeHighlight', () => {
   });
 });
 
+describe('codeSpan', () => {
+  it.each([
+    ['a query fragment', '=-TLCGUpoD6c', '`=-TLCGUpoD6c`'],
+    [
+      'Markdown and HTML characters',
+      '*a* _b_ <c> [d](e) \\ &amp; | #',
+      '`*a* _b_ <c> [d](e) \\ &amp; | #`',
+    ],
+    ['a backtick inside', 'x`-y', '``x`-y``'],
+    ['a run of two backticks inside', 'a``b`c', '```a``b`c```'],
+    ['a backtick at the start', '`-y', '`` `-y ``'],
+    ['a backtick at the end', 'v=`', '`` v=` ``'],
+    ['a backtick alone', '`', '`` ` ``'],
+    ['a space at each end', ' a ', '`  a  `'],
+    ['a space at one end', ' a', '` a`'],
+    ['spaces alone', '  ', '`  `'],
+  ])('wraps %s past its longest backtick run', (_label, value, expected) => {
+    expect(codeSpan(value)).toBe(expected);
+  });
+
+  it.each([
+    '=-TLCGUpoD6c',
+    '"-release notes"',
+    'en.wikipedia.org/wiki/M%C3%BCnchhausen_trilemma',
+    'example.com/x`%28y%29',
+    'x`-y',
+    'a``b`c',
+    '`-y',
+    'v=`',
+    '`',
+    '```',
+    ' a ',
+    ' a',
+    '  ',
+    '\uFEFF/x\uFFFD',
+    '*a* _b_ <c> [d](e) \\ &amp; | #',
+  ])('reads back %j exactly under CommonMark', (value) => {
+    expect(readCodeSpans(`see ${codeSpan(value)} here`)).toEqual([value]);
+  });
+
+  it('renders an empty value as nothing', () => {
+    expect(codeSpan('')).toBe('');
+  });
+
+  it('maps each line break to a space, as a code span reads one back, so no line of the value starts a block', () => {
+    expect(codeSpan('a\n# b\r\nc\rd')).toBe('`a # b c d`');
+    expect(codeSpan('\na\n')).toBe('`  a  `');
+    expect(readCodeSpans(`see ${codeSpan('\na\n')} here`)).toEqual([' a ']);
+  });
+});
+
 describe('quoteBody', () => {
   it('fences the body, prefixes every line, and keeps a blank line as a bare >', () => {
     expect(quoteBody('a\n\n# h\n> q')).toBe('> ```\n> a\n>\n> # h\n> > q\n> ```');
@@ -201,7 +254,18 @@ describe('markdown-escape — worst-case timing', () => {
     escapeLines(input, '  ');
     escapeHighlight(input);
     quoteBody(input, '  ');
+    codeSpan(input);
     markdownLink('link', `https://e.test/${input}`);
+  };
+
+  /** Backtick runs of length 1, 2, 3, …, each after an `a`, cut to `n` characters. */
+  const growingBacktickRuns = (n: number) => {
+    const parts: string[] = [];
+    for (let length = 0, run = 1; length < n; run++) {
+      parts.push(`a${'`'.repeat(run)}`);
+      length += run + 1;
+    }
+    return parts.join('').slice(0, n);
   };
 
   /** One call's CPU ceiling: 10 ms plus 1 ms per 1,000 characters. */
@@ -212,6 +276,8 @@ describe('markdown-escape — worst-case timing', () => {
     ['a run of "\\"', repeat('\\')],
     ['a run of "*"', repeat('*'), 40_000],
     ['a run of "`"', repeat('`')],
+    ['backtick runs of growing length', growingBacktickRuns],
+    ['a run of "`" between spaces', (n: number) => ` ${'`'.repeat(n - 2)} `],
     ['a run of "_"', repeat('_')],
     ['a run of "#" after a space', (n: number) => `a ${'#'.repeat(n - 2)}`],
     ['a run of "<"', repeat('<')],
@@ -237,6 +303,7 @@ describe('markdown-escape — worst-case timing', () => {
     (_label, make, to) => {
       expectLinearCpu({ make, run, maxMs, ...(to && { to }) });
     },
-    120_000,
+    /** Synchronous: vitest cannot interrupt the body, so a timeout would only fail linear work under load. */
+    0,
   );
 });

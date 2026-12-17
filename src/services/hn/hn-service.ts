@@ -16,7 +16,7 @@ import {
 import { escapeMarkdownInline, fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
 
 import { getServerConfig } from '@/config/server-config.js';
-import type { AlgoliaResponse, HnFeedType, HnItem, HnUser } from './types.js';
+import type { AlgoliaHit, AlgoliaResponse, HnFeedType, HnItem, HnUser } from './types.js';
 
 const HN_API = 'https://hacker-news.firebaseio.com/v0';
 const ALGOLIA_API = 'https://hn.algolia.com/api/v1';
@@ -131,12 +131,29 @@ function throughLastTag(text: string, rewrite: (head: string) => string): string
   return rewrite(text.slice(0, end)) + text.slice(end);
 }
 
+/** A tag: a `<`, then everything up to the nearest `>`. */
+const TAG = /<[^>]+>/g;
+
+/** A whole `<i>` or `</i>` tag. */
+const ITALIC_TAG = /^<\/?i>$/i;
+
 /**
  * Remove every tag. One pass is complete: a `<` the pass leaves is followed
  * directly by `>` or by no `>` at all, and removing a tag changes neither.
  */
 function stripTags(text: string): string {
-  return throughLastTag(text, (head) => head.replace(/<[^>]+>/g, ''));
+  return throughLastTag(text, (head) => head.replace(TAG, ''));
+}
+
+/**
+ * {@link stripTags}, except that each `<i>` and `</i>` becomes one `*`. HN makes
+ * italics only from text its author typed between asterisks, so this restores
+ * what was typed; one pass stays complete, since a `*` is no part of a tag.
+ */
+function stripTagsKeepingItalics(text: string): string {
+  return throughLastTag(text, (head) =>
+    head.replace(TAG, (tag) => (ITALIC_TAG.test(tag) ? '*' : '')),
+  );
 }
 
 /**
@@ -189,6 +206,9 @@ function renderLink(rawHref: string, rawText: string): string {
  * reaches the indentation of a block that opens the body. Once the blocks are
  * back, only whole blank lines are dropped from the start. HN ends each block
  * with a line break, so whitespace at the end goes whatever it belongs to.
+ *
+ * Italics turn into asterisks only after the links render: a link whose text
+ * is its own URL in italics still collapses to the bare URL.
  */
 function toPlainText(html: string, keepEm: boolean): string {
   if (!html) return '';
@@ -208,7 +228,7 @@ function toPlainText(html: string, keepEm: boolean): string {
       renderLink(opener[1] ?? '', inner),
     ),
   );
-  text = decodeHtmlEntities(stripTags(text)).trim();
+  text = decodeHtmlEntities(stripTagsKeepingItalics(text)).trim();
   text = text.replace(CODE_MASK, (_, i: string) => codeBlocks[Number(i)] ?? '');
   text = text.replace(LEADING_BLANK_LINES, '').trimEnd();
 
@@ -219,21 +239,106 @@ function toPlainText(html: string, keepEm: boolean): string {
  * Strip an HN HTML body (`text`, `about`, and Algolia's `comment_text` /
  * `story_text`) to plain text: `<p>` becomes a blank line, code blocks are kept
  * verbatim, each link renders once as its full URL — or as `text (url)` when
- * the text is something else — other tags are removed, and entities are
- * decoded exactly once. Titles are not HTML, though some arrive entity-encoded:
- * they take {@link decodeHtmlEntities} alone and never pass through here.
+ * the text is something else — each `<i>` and `</i>` becomes one `*`, other
+ * tags are removed, and entities are decoded exactly once. Italics come back
+ * as the `*…*` their author typed, so asterisks the author meant literally (HN
+ * shows `\*` and `**` as `*`) read the same. Titles are not HTML, though some
+ * arrive entity-encoded: they take {@link decodeHtmlEntities} alone and never
+ * pass through here.
  */
 export function stripHtml(html: string): string {
   return toPlainText(html, false);
 }
 
 /**
- * {@link stripHtml} for an Algolia highlight value, which is the field's HTML
- * with `<em>` inserted around matched terms: the `<em>…</em>` markers survive,
- * including inside a link collapsed to its href.
+ * {@link stripHtml} for an Algolia highlight value as {@link HnService.search}
+ * returns it, which is the field's HTML with `<em>` inserted around matched
+ * terms: the `<em>…</em>` markers survive, including inside a link collapsed to
+ * its href, and italics become `*` around them as they do in
+ * {@link stripHtml}, so `<i><em>x</em></i>` reads `*<em>x</em>*`.
  */
 export function stripHtmlPreservingEm(html: string): string {
   return toPlainText(html, true);
+}
+
+/** A numeric character reference, as {@link decodeHtmlEntities} reads one. */
+const NUMERIC_REFERENCE = /&#(?:x([0-9a-fA-F]+)|(\d+));/y;
+
+/** A marker Algolia puts around a matched term. */
+const HIGHLIGHT_MARKER = /<\/?em>/y;
+
+/** The numeric reference that starts at `at` in `text`, if one does. */
+function numericReferenceAt(text: string, at: number): RegExpExecArray | null {
+  if (text[at] !== '&') return null;
+  NUMERIC_REFERENCE.lastIndex = at;
+  return NUMERIC_REFERENCE.exec(text);
+}
+
+/** The character a numeric reference stands for. */
+function referencedCharacter([, hex, dec = '']: RegExpExecArray): string {
+  return fromCodePoint(hex ? parseInt(hex, 16) : parseInt(dec, 10));
+}
+
+/** Whether `text` reads `expected` from `at` once its numeric references are decoded. */
+function readsAt(text: string, at: number, expected: string): boolean {
+  let read = '';
+  for (let i = at; read.length < expected.length && i < text.length; ) {
+    const reference = numericReferenceAt(text, i);
+    read += reference ? referencedCharacter(reference) : text[i];
+    i += reference ? reference[0].length : 1;
+  }
+  return read.startsWith(expected);
+}
+
+/**
+ * An Algolia highlight value with the numeric references Algolia decoded in it
+ * put back as `raw`, the field it highlights, spells them. Algolia writes a
+ * field's highlight with every numeric reference decoded (`&#60;` as `<`,
+ * `&#x27;` as `'`) and every named one as typed, so a `<` an author typed as
+ * `&#60;` reached {@link stripHtmlPreservingEm} looking like the start of a
+ * tag, and an `&#38;lt;` was decoded twice. The result is `raw` with the
+ * value's `<em>` and `</em>` markers where Algolia put them.
+ *
+ * One left-to-right walk of both strings. A `<em>` or `</em>` in the value is
+ * a marker unless `raw` reads that same text there, as a body that typed
+ * `&#60;em&#62;` does. A value that is not `raw` with its numeric references
+ * decoded and markers added comes back as sent: Algolia changed something
+ * else, so what `raw` reads under each marker is unknown, while the value as
+ * sent strips as it always has.
+ */
+export function restoreNumericReferences(value: string, raw: string): string {
+  // A field without a numeric reference held nothing for Algolia to decode.
+  if (!raw.includes('&#')) return value;
+
+  let restored = '';
+  // `raw` before `copied` is already in `restored`.
+  let copied = 0;
+  let r = 0;
+  for (let v = 0; v < value.length; ) {
+    if (value[v] === '<') {
+      HIGHLIGHT_MARKER.lastIndex = v;
+      const marker = HIGHLIGHT_MARKER.exec(value)?.[0];
+      if (marker && !readsAt(raw, r, marker)) {
+        restored += raw.slice(copied, r) + marker;
+        copied = r;
+        v += marker.length;
+        continue;
+      }
+    }
+    const reference = numericReferenceAt(raw, r);
+    if (reference) {
+      const character = referencedCharacter(reference);
+      if (!value.startsWith(character, v)) return value;
+      v += character.length;
+      r += reference[0].length;
+    } else if (r < raw.length && value[v] === raw[r]) {
+      v++;
+      r++;
+    } else {
+      return value;
+    }
+  }
+  return r === raw.length ? restored + raw.slice(copied) : value;
 }
 
 /** Normalize empty URL strings to undefined. */
@@ -671,6 +776,16 @@ async function withUpstreamHttpErrors<T>(upstream: string, fn: () => Promise<T>)
 // Service
 // ---------------------------------------------------------------------------
 
+/** Every field Algolia highlights that a hit also carries as stored, under the same name. */
+const HIGHLIGHTED_FIELDS = [
+  'title',
+  'url',
+  'author',
+  'comment_text',
+  'story_text',
+  'story_title',
+] as const satisfies readonly (keyof NonNullable<AlgoliaHit['_highlightResult']>)[];
+
 export class HnService {
   private readonly concurrencyLimit: number;
 
@@ -842,17 +957,30 @@ export class HnService {
    * `restrictSearchableAttributes` is non-empty, it is comma-joined onto
    * Algolia's `restrictSearchableAttributes` param.
    *
+   * `parentId` goes out as the numeric filter `parent_id=<id>`, first among
+   * them. Algolia's API page lists only `created_at_i`, `points`, and
+   * `num_comments` as numeric fields, but the HN index honors `parent_id`, which
+   * only comment records carry. A numeric field the index lacks matches nothing
+   * rather than failing, so if Algolia ever drops it, parentId searches come
+   * back empty, not as an error.
+   *
    * A query is sent with `getRankingInfo=1`, without which Algolia leaves
    * `parsedQuery` out. A caller checks it for `""`: Algolia found no term in the
    * query, and the response is the filters' own result.
+   *
+   * Each highlight value comes back with the numeric references Algolia decoded
+   * in it put back from the hit's own copy of the field
+   * ({@link restoreNumericReferences}), so it reads as that field with `<em>`
+   * markers added.
    */
-  search(
+  async search(
     params: {
       query?: string | undefined;
       restrictSearchableAttributes?: readonly string[] | undefined;
       tags?: string | undefined;
       author?: string | undefined;
       storyId?: number | undefined;
+      parentId?: number | undefined;
       sort: 'relevance' | 'date';
       dateRange?: { start?: string | undefined; end?: string | undefined } | undefined;
       minPoints?: number | undefined;
@@ -885,6 +1013,7 @@ export class HnService {
     if (tagParts.length) url.searchParams.set('tags', tagParts.join(','));
 
     const numericFilters: string[] = [];
+    if (params.parentId != null) numericFilters.push(`parent_id=${params.parentId}`);
     if (params.minPoints != null) numericFilters.push(`points>=${params.minPoints}`);
     if (params.minComments != null) numericFilters.push(`num_comments>=${params.minComments}`);
     const bounds = params.dateRange ? dateRangeToEpochSeconds(params.dateRange) : {};
@@ -892,7 +1021,17 @@ export class HnService {
     if (bounds.end != null) numericFilters.push(`created_at_i<${bounds.end}`);
     if (numericFilters.length) url.searchParams.set('numericFilters', numericFilters.join(','));
 
-    return this.getJson('Algolia', 'hn.search', url, ctx);
+    const response = await this.getJson<AlgoliaResponse>('Algolia', 'hn.search', url, ctx);
+    for (const hit of response.hits) {
+      for (const field of HIGHLIGHTED_FIELDS) {
+        const highlight = hit._highlightResult?.[field];
+        const raw = hit[field];
+        if (highlight && typeof raw === 'string') {
+          highlight.value = restoreNumericReferences(highlight.value, raw);
+        }
+      }
+    }
+    return response;
   }
 }
 

@@ -1,8 +1,9 @@
 /**
  * @fileoverview Encoders that place text the server did not author into
  * `content[]`, so a CommonMark parse keeps its Markdown and HTML characters as
- * text. A single-line field is escaped, a body sits in a quoted code fence, and a
- * URL goes through the framework's `markdownLink`. Whitespace can still differ
+ * text. A single-line field is escaped, a value quoted in a sentence the server
+ * wrote sits in a code span, a body sits in a quoted code fence, and a URL goes
+ * through the framework's `markdownLink`. Whitespace can still differ
  * from `structuredContent`: CR and CRLF read back as LF, a line break in a
  * single-line field as a space, and some parsers drop a space that ends a title.
  * @module mcp-server/tools/markdown-escape
@@ -50,6 +51,20 @@ export function escapeLines(text: string, indent: string): string {
  */
 export function escapeHighlight(text: string): string {
   return escapeInline(text).replace(MARKER_ESCAPE, '');
+}
+
+/**
+ * Wrap a single-line value in a code span, for a sentence the server wrote that
+ * quotes it — a fragment of the caller's query, or a term Algolia parsed from
+ * it — so a CommonMark parse reads it back exactly and a caller can copy it
+ * without escapes. The fence outgrows the longest backtick run in the value, and
+ * a space pads each side when a backtick touches either end or the value both
+ * starts and ends with a space. Each line break becomes a space, which is how a
+ * code span reads one back anyway, so no line of the value can start a block.
+ * An empty value renders as nothing.
+ */
+export function codeSpan(text: string): string {
+  return markdown().inlineCode(text.replace(LINE_BREAK, ' ')).build();
 }
 
 /**

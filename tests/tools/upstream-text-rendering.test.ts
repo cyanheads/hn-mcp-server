@@ -1435,3 +1435,202 @@ describe('entity-encoded titles', () => {
     expect(sc.item.title).toBe('<em>x</em> AT&T <Dialog>');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Italics (#88)
+// ---------------------------------------------------------------------------
+
+describe('italics come back as *…* in every body, inside the fence (#88)', () => {
+  /** Item 50600204's text: an italic first line quoting the comment it answers. */
+  const QUOTING_HTML =
+    '<i>Every repair shop has matching paint.</i><p>You might be surprised how untrue this is.  Very few cars are plain-white (say, semi-gloss white like you&#x27;d use on a ceiling).  They mostly all have different amounts of metallic flake or some tinting (subtly silver or gold or pink&#x2F;chamgane, etc).';
+  const QUOTING_LINES = [
+    '*Every repair shop has matching paint.*',
+    '',
+    "You might be surprised how untrue this is.  Very few cars are plain-white (say, semi-gloss white like you'd use on a ceiling).  They mostly all have different amounts of metallic flake or some tinting (subtly silver or gold or pink/chamgane, etc).",
+  ];
+
+  it('hn_get_thread: root text and comment text', async () => {
+    serve({
+      1: { id: 1, type: 'story', by: 'op', title: 'T', text: 'Why <i>this</i>?', kids: [50600204] },
+      50600204: {
+        by: 'alistairSH',
+        id: 50600204,
+        parent: 1,
+        text: QUOTING_HTML,
+        time: T,
+        type: 'comment',
+      },
+    });
+
+    const { sc, text } = await call(getThread, { itemId: 1, depth: 1 });
+
+    expect(sc.item.text).toBe('Why *this*?');
+    expect(sc.comments[0].text).toBe(QUOTING_LINES.join('\n'));
+    expect(text).toBe(
+      [
+        '## T',
+        'id:1 | type:story | by op | 1 replies',
+        ...quoted('', ['Why *this*?']),
+        '',
+        '---',
+        '',
+        `**alistairSH** (id:50600204 | depth:0 | parent:1 | 0 replies | ${MINUTE})`,
+        ...quoted('', QUOTING_LINES),
+      ].join('\n'),
+    );
+  });
+
+  it('hn_get_user: about and submission text', async () => {
+    serve(
+      { 8: { id: 8, type: 'comment', by: 'u', parent: 7, text: 'a<i>b</i>c', time: 1600000000 } },
+      {
+        '/user/u.json': {
+          id: 'u',
+          karma: 1,
+          created: 1600000000,
+          about: QUOTING_HTML,
+          submitted: [8],
+        },
+      },
+    );
+
+    const { sc, text } = await call(getUser, { username: 'u', includeSubmissions: true });
+
+    expect(sc.user.about).toBe(QUOTING_LINES.join('\n'));
+    expect(sc.submissions[0].text).toBe('a*b*c');
+    expect(text).toBe(
+      [
+        '## u',
+        '**Karma:** 1 | **Joined:** Sep 2020 (t:1600000000) | **Total submissions:** 1',
+        '',
+        ...quoted('', QUOTING_LINES),
+        '',
+        '### Submissions',
+        '- **[comment]** — id:8 | parent:7 | 2020-09-13 (t:1600000000)',
+        ...quoted('  ', ['a*b*c']),
+      ].join('\n'),
+    );
+  });
+
+  it('hn_get_stories: story text', async () => {
+    serve(
+      { 12: { id: 12, type: 'story', by: 'u', title: 'Ask HN: x', text: QUOTING_HTML, time: T } },
+      { '/askstories.json': [12] },
+    );
+
+    const { sc, text } = await call(getStories, { feed: 'ask', count: 1 });
+
+    expect(sc.stories[0].text).toBe(QUOTING_LINES.join('\n'));
+    expect(text).toBe(
+      [
+        '## ask stories',
+        '',
+        '[1] Ask HN: x',
+        `id:12 | story | by u | ${DAY}`,
+        ...quoted('', QUOTING_LINES),
+      ].join('\n'),
+    );
+  });
+
+  it('hn_search_content: hit text and its highlight, which reads as the text once its markers go (hit 50938818)', async () => {
+    serveSearch([
+      {
+        objectID: '50938818',
+        author: 'u',
+        created_at: '2026-12-16T00:00:00Z',
+        story_id: 50938000,
+        story_title: 'S',
+        comment_text:
+          'Rust is designed to catch <i>mistakes</i>, not to defend against adversarial usage. That&#x27;s what sandboxes are for.',
+        _highlightResult: {
+          comment_text: {
+            matchLevel: 'full',
+            matchedWords: ['mistakes'],
+            value:
+              "Rust is designed to catch <i><em>mistakes</em></i>, not to defend against adversarial usage. That's what sandboxes are for.",
+          },
+        },
+      },
+    ]);
+
+    const { sc, text } = await call(searchHn, { query: 'mistakes', tags: 'comment' });
+
+    const body =
+      "Rust is designed to catch *mistakes*, not to defend against adversarial usage. That's what sandboxes are for.";
+    const highlight = body.replace('*mistakes*', '*<em>mistakes</em>*');
+    expect(sc.hits[0].text).toBe(body);
+    expect(sc.hits[0].highlights.text).toBe(highlight);
+    expect(sc.hits[0].highlights.text.replace(/<\/?em>/g, '')).toBe(sc.hits[0].text);
+    expect(text.split('\n').slice(2)).toEqual([
+      '### Comment on "S" (story id:50938000)',
+      'id:50938818 | u | 2026-12-16T00:00:00Z',
+      ...quoted('', [body]),
+      '',
+      '> match — terms: mistakes | body:',
+      ...quoted('', [highlight]),
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Numeric references in a highlight
+// ---------------------------------------------------------------------------
+
+describe('a highlight keeps the text its body typed as numeric references', () => {
+  it('hn_search_content: hit 568652, whose body typed < and > as &#60; and &#62;', async () => {
+    serveSearch([
+      {
+        objectID: '568652',
+        author: 'wallflower',
+        created_at: '2009-04-18T19:38:42Z',
+        story_id: 568556,
+        story_title: 'Ask HN: Sales book recommendation?',
+        comment_text:
+          '"Go for No"<p>Incorrect model: Success &#60;--- Me ---&#62; Failure\nCorrect model: Me ---&#62; Failure ---&#62; Success<p>More about the book:<p><a href="http://news.ycombinator.com/item?id=415531" rel="nofollow">http://news.ycombinator.com/item?id=415531</a>',
+        _highlightResult: {
+          comment_text: {
+            matchLevel: 'full',
+            matchedWords: ['incorrect', 'model', 'failure'],
+            value:
+              '"Go for No"<p><em>Incorrect model</em>: Success <--- Me ---> <em>Failure</em>\nCorrect model: Me ---> <em>Failure</em> ---> Success<p>More about the book:<p><a href="http://news.ycombinator.com/item?id=415531" rel="nofollow">http://news.ycombinator.com/item?id=415531</a>',
+          },
+        },
+      },
+    ]);
+
+    const { sc, text } = await call(searchHn, { query: 'failure', tags: 'comment' });
+
+    const body = [
+      '"Go for No"',
+      '',
+      'Incorrect model: Success <--- Me ---> Failure',
+      'Correct model: Me ---> Failure ---> Success',
+      '',
+      'More about the book:',
+      '',
+      'http://news.ycombinator.com/item?id=415531',
+    ];
+    const highlight = [
+      '"Go for No"',
+      '',
+      '<em>Incorrect model</em>: Success <--- Me ---> <em>Failure</em>',
+      'Correct model: Me ---> <em>Failure</em> ---> Success',
+      '',
+      'More about the book:',
+      '',
+      'http://news.ycombinator.com/item?id=415531',
+    ];
+    expect(sc.hits[0].text).toBe(body.join('\n'));
+    expect(sc.hits[0].highlights.text).toBe(highlight.join('\n'));
+    expect(sc.hits[0].highlights.text.replace(/<\/?em>/g, '')).toBe(sc.hits[0].text);
+    expect(text.split('\n').slice(2)).toEqual([
+      '### Comment on "Ask HN: Sales book recommendation?" (story id:568556)',
+      'id:568652 | wallflower | 2009-04-18T19:38:42Z',
+      ...quoted('', body),
+      '',
+      '> match — terms: incorrect, model, failure | body:',
+      ...quoted('', highlight),
+    ]);
+  });
+});

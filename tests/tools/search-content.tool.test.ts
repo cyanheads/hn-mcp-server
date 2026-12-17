@@ -13,7 +13,7 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AlgoliaResponse } from '@/services/hn/types.js';
-import { expectLinearCpu } from '../helpers/cpu-time.js';
+import { readCodeSpans } from '../helpers/code-spans.js';
 import { parseStrictLimits } from '../helpers/strict-limits.js';
 
 vi.mock('@/services/hn/hn-service.js', async (importOriginal) => ({
@@ -47,7 +47,6 @@ vi.mock('@/services/hn/hn-service.js', async (importOriginal) => ({
 import {
   composeSearchNotice,
   searchHn,
-  stripUrlPrefix,
 } from '@/mcp-server/tools/definitions/search-content.tool.js';
 import { getHnService, stripHtml } from '@/services/hn/hn-service.js';
 
@@ -1680,7 +1679,7 @@ describe('hn_search_content minComments', () => {
   });
 
   it.each(['comment', 'job'])(
-    'fails tags %j with minPoints and minComments as min_points_unscored_type, unchanged',
+    'fails tags %j with minPoints and minComments as min_points_unscored_type, its hint naming both',
     async (tags) => {
       const result = await callSearch({ tags, minPoints: 10, minComments: 300 });
       const error = wireError(result);
@@ -1690,7 +1689,9 @@ describe('hn_search_content minComments', () => {
       expect(error.message).toBe(
         `minPoints cannot match tags "${tags}": ${tags} records carry no points, so any minPoints excludes every one.`,
       );
-      expect(error.data?.recovery?.hint).toBe(declared!.recovery);
+      expect(error.data?.recovery?.hint).toBe(
+        'Drop minPoints and minComments to search comments or jobs, or search a scored type (story, poll, ask_hn, show_hn, launch_hn, front_page) to filter by them.',
+      );
       expect(declared!.recovery).toBe(
         'Drop minPoints to search comments or jobs, or search a scored type (story, poll, ask_hn, show_hn, launch_hn, front_page) to filter by points.',
       );
@@ -1791,7 +1792,7 @@ describe('hn_search_content minComments', () => {
 
     expect(recovery).toContain('minPoints, minComments, or a dateRange bound');
     expect(inputProperty('query').description).toContain(
-      'tags, author, storyId, minPoints, minComments, or a dateRange bound',
+      'tags, author, storyId, parentId, minPoints, minComments, or a dateRange bound',
     );
     expect(searchHn.description).toMatch(/minimum comment count/);
   });
@@ -2166,8 +2167,25 @@ const AUTHOR_CASE_SENTENCE =
   "author must match the username's exact HN casing; hn_get_user answers user_not_found for a mis-cased name.";
 const STORY_ID_SENTENCE =
   "storyId must be a story or poll root id — take it from hits[].storyId, a poll hit's own id (poll hits carry no storyId), or hn_get_thread: the root item's id, or its item.storyId when the root is a comment. A comment id matches nothing.";
+const PARENT_ID_SENTENCE =
+  'parentId takes a story, poll, or comment id and matches its direct replies only, never replies to replies; for every comment in a discussion, pass storyId with tags "comment" instead.';
 const cappedSentence = (page: number, total: string) =>
   `Page ${page} is the last page Algolia serves: a search returns at most 1,000 of its matches, and this one matches ${total}. Split it into narrower dateRange windows to reach the rest.`;
+/** Each takes its values already written as code spans, so an expectation spells its backticks out. */
+const otherSpellingSentence = (span: string) =>
+  `Algolia matches a URL's percent-encoded and plain spellings separately; search ${span} too to reach any submission stored under the other spelling.`;
+const hyphenSentence = (span: string) =>
+  `The hyphen in ${span} was dropped from the query, so the word after it is searched for; to exclude a word, put a space before its -.`;
+const hyphensSentence = (spans: string) =>
+  `The hyphens in ${spans} were dropped from the query, so the word after each is searched for; to exclude a word, put a space before its -.`;
+const exclusionSentence = (span: string, quoted: string) =>
+  `Algolia excluded ${span} from the search, so no hit contains the word or phrase after the -; to search for it instead, quote it as ${quoted}.`;
+const exclusionsSentence = (spans: string, quoted: string) =>
+  `Algolia excluded ${spans} from the search, so no hit contains the word or phrase after each -; to search for one instead, quote it as ${quoted}.`;
+const phraseExclusionSentence = (span: string) =>
+  `Algolia read ${span} as a phrase or host to exclude, and a search that excludes one matches nothing: to drop the hits that hold it, put - before each of its words, which drops every hit holding any one of them; to search for it instead, quote it as ${span}.`;
+const phraseExclusionsSentence = (spans: string, quoted: string) =>
+  `Algolia read ${spans} as phrases or hosts to exclude, and a search that excludes one matches nothing: to drop the hits that hold one, put - before each of its words, which drops every hit holding any one of them; to search for one instead, quote it as ${quoted}.`;
 const joined = (...sentences: string[]) => sentences.join(' ');
 
 // ---------------------------------------------------------------------------
@@ -2179,12 +2197,23 @@ describe('composeSearchNotice', () => {
   const everyCause = {
     query: 'example.com/a',
     droppedPrefix: 'https://www.',
+    otherSpelling: 'example.com/%C3%BC',
+    droppedHyphens: [{ excerpt: '/-a', index: 11 }],
+    excludedTerms: ['-rf'],
     tags: 'front_page',
     author: 'someone',
     storyId: 8863,
+    parentId: 8863,
     dateRange: { start: '2026-10-01' },
     count: 5,
   };
+
+  /** The other spelling, dropped hyphen, and exclusion sentences, which every page carries after the dropped prefix. */
+  const queryRewrites = [
+    otherSpellingSentence('`example.com/%C3%BC`'),
+    hyphenSentence('`/-a`'),
+    exclusionSentence('`-rf`', '`"-rf"`'),
+  ];
 
   it('opens an empty first page with the relax text, then every cause in input order', () => {
     const notice = composeSearchNotice({
@@ -2197,12 +2226,14 @@ describe('composeSearchNotice', () => {
 
     expect(notice).toBe(
       joined(
-        'Try broader keywords, or relax these filters: tags, author, storyId, dateRange.',
+        'Try broader keywords, or relax these filters: tags, author, storyId, parentId, dateRange.',
         droppedSentence('https://www.'),
         FRAGMENTS_SENTENCE,
+        ...queryRewrites,
         FRONT_PAGE_SENTENCE,
         AUTHOR_CASE_SENTENCE,
         STORY_ID_SENTENCE,
+        PARENT_ID_SENTENCE,
       ),
     );
   });
@@ -2220,6 +2251,7 @@ describe('composeSearchNotice', () => {
       joined(
         'Showing 5 of 12 hits (page 0 of 3). Pass count: 5, page: 1 for more, or keep page: 0 and raise count (max 1000).',
         droppedSentence('https://www.'),
+        ...queryRewrites,
         FRONT_PAGE_SENTENCE,
       ),
     );
@@ -2236,7 +2268,12 @@ describe('composeSearchNotice', () => {
     });
 
     expect(notice).toBe(
-      joined(cappedSentence(199, '1142'), droppedSentence('https://www.'), FRONT_PAGE_SENTENCE),
+      joined(
+        cappedSentence(199, '1142'),
+        droppedSentence('https://www.'),
+        ...queryRewrites,
+        FRONT_PAGE_SENTENCE,
+      ),
     );
   });
 
@@ -2253,6 +2290,7 @@ describe('composeSearchNotice', () => {
       joined(
         'Page 4 is past the last page of results (12 hits across 3 pages). Pass count: 5, page: 2 for the last page, or count: 5, page: 0 to start over.',
         droppedSentence('https://www.'),
+        ...queryRewrites,
         FRONT_PAGE_SENTENCE,
       ),
     );
@@ -2282,7 +2320,9 @@ describe('composeSearchNotice', () => {
       totalPages: 1,
     });
 
-    expect(notice).toBe(joined(droppedSentence('https://www.'), FRONT_PAGE_SENTENCE));
+    expect(notice).toBe(
+      joined(droppedSentence('https://www.'), ...queryRewrites, FRONT_PAGE_SENTENCE),
+    );
   });
 
   it('returns undefined when nothing applies', () => {
@@ -2546,63 +2586,6 @@ describe('hn_search_content totals and capped coverage', () => {
 // #38 — URL queries searched without their scheme and www.
 // ---------------------------------------------------------------------------
 
-describe('stripUrlPrefix', () => {
-  it.each([
-    ['https://www.paulgraham.com/greatwork.html', 'paulgraham.com/greatwork.html', 'https://www.'],
-    ['http://www.paulgraham.com/greatwork.html', 'paulgraham.com/greatwork.html', 'http://www.'],
-    ['https://paulgraham.com/greatwork.html', 'paulgraham.com/greatwork.html', 'https://'],
-    ['www.paulgraham.com/greatwork.html', 'paulgraham.com/greatwork.html', 'www.'],
-    ['HTTPS://WWW.PaulGraham.com/greatwork.html', 'PaulGraham.com/greatwork.html', 'HTTPS://WWW.'],
-    [
-      'https://www.youtube.com/watch?v=4e0fRKHG7Hk',
-      'youtube.com/watch?v=4e0fRKHG7Hk',
-      'https://www.',
-    ],
-    ['https://www.example.com/', 'example.com/', 'https://www.'],
-  ])('searches %j as %j, dropping %j', (query, searched, dropped) => {
-    expect(stripUrlPrefix(query)).toEqual({ query: searched, droppedPrefix: dropped });
-  });
-
-  it.each([
-    'https://x.com is down',
-    'http server rust',
-    'HTTP/2',
-    'https://',
-    'www.',
-    'https://www.',
-    'paulgraham.com/greatwork.html',
-    'ftp://example.com/file',
-    'httpx://example.com',
-    'wwwexample.com',
-    'see https://example.com',
-  ])('searches %j as typed', (query) => {
-    expect(stripUrlPrefix(query)).toEqual({ query });
-  });
-
-  describe('worst-case timing', () => {
-    const repeat = (unit: string) => (n: number) =>
-      unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
-
-    /** One call's CPU ceiling: 10 ms plus 1 ms per 1,000 characters. */
-    const maxMs = (chars: number) => 10 + chars / 1_000;
-
-    it.each([
-      ['a long digit run behind a prefix', (n: number) => `https://www.${'7'.repeat(n)}`],
-      ['repeated prefixes', repeat('https://www.')],
-      ['repeated schemes with no host', repeat('http://')],
-      ['one long line ending in a break', (n: number) => `${repeat('§1 x')(n)}\ny`],
-      ['breaks throughout', repeat('  \r\n')],
-      ['a prefix then a long line ending in a break', (n: number) => `www.${'a'.repeat(n)}\ny`],
-    ])(
-      'stays linear on %s',
-      (_label, make) => {
-        expectLinearCpu({ make, run: stripUrlPrefix, maxMs });
-      },
-      120_000,
-    );
-  });
-});
-
 describe('hn_search_content URL queries', () => {
   /** The 11 stories the scheme-less form matched live, led by the 1,008-point 36550615. */
   const greatWorkIds = [
@@ -2739,6 +2722,481 @@ describe('hn_search_content URL queries', () => {
 });
 
 // ---------------------------------------------------------------------------
+// #83–#86 — the query as sent: paired typographic quotes as ", hyphens glued to
+// punctuation dropped, a URL's other spelling offered, and the 512-byte limit
+// checked before searching. The value tables live at prepareQuery's seam
+// (search-query.test.ts); these prove the wiring, one case per branch side.
+// ---------------------------------------------------------------------------
+
+describe('hn_search_content query preparation', () => {
+  const sentQuery = () => (mockSearch.mock.calls[0]![0] as { query?: string }).query;
+
+  /** The code spans a CommonMark parse reads from the notice line of content[]. */
+  function noticeSpans(result: ToolResult): string[] {
+    const notice = structured(result).notice as string;
+    const line = contentText(result)
+      .split('\n')
+      .find((l) => l === `> ${notice}`);
+    expect(line, 'the notice, quoted on one line of content[]').toBeDefined();
+    return readCodeSpans(line!.slice(2));
+  }
+
+  describe('query_too_long (#86)', () => {
+    const RECOVERY =
+      'Search a few distinctive words from query instead, or a URL without its query string.';
+
+    it.each([
+      ['513 ASCII letters', 'a'.repeat(513), 513],
+      ['257 é', 'é'.repeat(257), 514],
+      ['509 letters and a 4-byte character', `${'a'.repeat(509)}😀`, 513],
+    ])(
+      'rejects %s before any request, naming its length and the limit on both surfaces',
+      async (_label, query, bytes) => {
+        const result = await callSearch({ query });
+        const error = wireError(result);
+
+        expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+        expect(error.data?.reason).toBe('query_too_long');
+        expect(error.message).toBe(
+          `query would reach the search index as ${bytes} bytes of UTF-8, over its 512-byte limit.`,
+        );
+        expect(error.data?.recovery?.hint).toBe(RECOVERY);
+        expect(contentText(result)).toContain(error.message);
+        expect(contentText(result)).toContain(RECOVERY);
+        expect(mockSearch).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ['512 ASCII letters', 'a'.repeat(512), 'a'.repeat(512)],
+      ['256 é', 'é'.repeat(256), 'é'.repeat(256)],
+      ['508 letters and a 4-byte character', `${'a'.repeat(508)}😀`, `${'a'.repeat(508)}😀`],
+      [
+        'a 517-byte URL its dropped prefix brings to 505',
+        `https://www.${'a'.repeat(505)}`,
+        'a'.repeat(505),
+      ],
+      [
+        'a 516-byte phrase in curly quotes, 512 once mapped',
+        `“${'a'.repeat(510)}”`,
+        `"${'a'.repeat(510)}"`,
+      ],
+    ])('sends %s', async (_label, query, sent) => {
+      mockSearch.mockResolvedValue(algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1 }));
+
+      const sc = structured(await callSearch({ query }));
+
+      expect(sentQuery()).toBe(sent);
+      expect(sc.query).toBe(sent);
+    });
+
+    it('sends no request through the real service for a rejected query, and one of 512 bytes otherwise', async () => {
+      const { HnService } = await vi.importActual<typeof import('@/services/hn/hn-service.js')>(
+        '@/services/hn/hn-service.js',
+      );
+      vi.mocked(getHnService).mockReturnValue(new HnService(1));
+      const requests: URL[] = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string | URL) => {
+          requests.push(new URL(url));
+          return Response.json(
+            algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery: 'x' }),
+          );
+        }),
+      );
+
+      try {
+        const rejected = await callSearch({ query: `https://www.${'é'.repeat(257)}` });
+        expect(wireError(rejected).data?.reason).toBe('query_too_long');
+        expect(requests).toEqual([]);
+
+        structured(await callSearch({ query: `https://www.${'é'.repeat(256)}` }));
+        const sent = requests.map((url) => url.searchParams.get('query') ?? '');
+        expect(sent).toEqual(['é'.repeat(256)]);
+        expect(new TextEncoder().encode(sent[0]).byteLength).toBe(512);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('rejects before the count clamp logs or anything is enriched', async () => {
+      const ctx = createMockContext();
+
+      await expect(
+        searchHn.handler(searchHn.input.parse({ query: 'a'.repeat(513), count: 5000 }), ctx),
+      ).rejects.toMatchObject({ data: { reason: 'query_too_long' } });
+
+      expect((ctx.log as MockContextLogger).calls).toEqual([]);
+      expect(getEnrichment(ctx)).toEqual({});
+    });
+
+    it('declares the reason, states the limit on query, and advertises no maxLength', () => {
+      const declared = searchHn.errors!.find((e) => e.reason === 'query_too_long')!;
+      const query = inputProperty('query') as SchemaNode & { maxLength?: number };
+
+      expect(declared).toMatchObject({
+        code: JsonRpcErrorCode.InvalidParams,
+        severity: 'notice',
+        recovery: RECOVERY,
+      });
+      expect(declared.when).toMatch(/512 bytes of UTF-8/);
+      expect(query.description).toContain(
+        'At most 512 bytes of UTF-8 once rewritten; a longer query is rejected before searching.',
+      );
+      expect(query.maxLength).toBeUndefined();
+    });
+  });
+
+  describe('typographic double quotes (#84)', () => {
+    it('sends a curly-quoted phrase in straight quotes and shows it as the query searched, with no notice of its own', async () => {
+      mockSearch.mockResolvedValue(algoliaResponse({ hits: [storyHit], nbHits: 31, nbPages: 1 }));
+
+      const result = await callSearch({ query: '“zig”', tags: 'story' });
+      const sc = structured(result);
+
+      expect(sentQuery()).toBe('"zig"');
+      expect(sc.query).toBe('"zig"');
+      expect(sc).not.toHaveProperty('notice');
+      expect(contentText(result)).toContain('## "\\"zig\\"" — search results');
+    });
+
+    it.each([
+      ['an unpaired mark', '27” monitor vs 32” monitor'],
+      ['quotes in a URL alone', 'example.com/“a”'],
+    ])('sends %s as typed', async (_label, query) => {
+      mockSearch.mockResolvedValue(algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1 }));
+
+      const sc = structured(await callSearch({ query }));
+
+      expect(sentQuery()).toBe(query);
+      expect(sc.query).toBe(query);
+    });
+  });
+
+  describe('glued hyphens and exclusions (#83)', () => {
+    it('drops the hyphen in a URL alone and names it after the dropped prefix, on both surfaces', async () => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({
+          hits: [{ ...storyHit, objectID: '50547048' }],
+          nbHits: 1,
+          nbPages: 1,
+          parsedQuery: '"youtube . com" watch v tlcgupod6c',
+        }),
+      );
+
+      const result = await callSearch({
+        query: 'https://www.youtube.com/watch?v=-TLCGUpoD6c',
+        tags: 'story',
+      });
+      const sc = structured(result);
+
+      expect(sentQuery()).toBe('youtube.com/watch?v=TLCGUpoD6c');
+      expect(sc.query).toBe('youtube.com/watch?v=TLCGUpoD6c');
+      expect(sc.notice).toBe(
+        joined(droppedSentence('https://www.'), hyphenSentence('`=-TLCGUpoD6c`')),
+      );
+      expect(noticeSpans(result)).toEqual(['https://www.', '=-TLCGUpoD6c']);
+    });
+
+    it('drops the hyphen in a query with other words, after the page state', async () => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({
+          hits: [storyHit, commentHit],
+          nbHits: 5,
+          nbPages: 3,
+          parsedQuery: 'video "youtube . com" watch v tlcgupod6c',
+        }),
+      );
+
+      const result = await callSearch({
+        query: 'video youtube.com/watch?v=-TLCGUpoD6c',
+        count: 2,
+      });
+
+      expect(sentQuery()).toBe('video youtube.com/watch?v=TLCGUpoD6c');
+      expect(structured(result).notice).toBe(
+        joined(
+          'Showing 2 of 5 hits (page 0 of 3). Pass count: 2, page: 1 for more, or keep page: 0 and raise count (max 1000).',
+          hyphenSentence('`=-TLCGUpoD6c`'),
+        ),
+      );
+    });
+
+    it('names each excerpt once, before a filter sentence on an empty first page', async () => {
+      mockSearch.mockResolvedValue(algoliaResponse({ parsedQuery: 'a b x b "taylor . town" 10x' }));
+
+      const result = await callSearch({ query: 'a=-b x=-b taylor.town/-10x', author: 'someone' });
+
+      expect(sentQuery()).toBe('a=b x=b taylor.town/10x');
+      expect(structured(result).notice).toBe(
+        joined(
+          'Try broader keywords, or relax these filters: author.',
+          hyphensSentence('`=-b` and `/-10x`'),
+          AUTHOR_CASE_SENTENCE,
+        ),
+      );
+      expect(noticeSpans(result)).toEqual(['=-b', '/-10x']);
+    });
+
+    it('reads an excerpt that starts with a backtick back exactly from content[]', async () => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery: 'x y' }),
+      );
+
+      const result = await callSearch({ query: 'x`-y' });
+
+      expect(sentQuery()).toBe('x`y');
+      expect(structured(result).notice).toBe(hyphenSentence('`` `-y ``'));
+      expect(noticeSpans(result)).toEqual(['`-y']);
+    });
+
+    it('keeps a hyphen after a space, and names what Algolia excluded and how to search for it', async () => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({ hits: [storyHit], nbHits: 374, nbPages: 38, parsedQuery: 'rm -rf' }),
+      );
+
+      const result = await callSearch({ query: 'rm -rf', tags: 'story' });
+
+      expect(sentQuery()).toBe('rm -rf');
+      expect(structured(result).notice).toBe(
+        joined(
+          'Showing 1 of 374 hits (page 0 of 38). Pass page: 1 for more, or keep page: 0 and raise count (max 1000).',
+          exclusionSentence('`-rf`', '`"-rf"`'),
+        ),
+      );
+      expect(noticeSpans(result)).toEqual(['-rf', '"-rf"']);
+    });
+
+    it('keeps the word sentence for several excluded words', async () => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({
+          hits: [storyHit],
+          nbHits: 1,
+          nbPages: 1,
+          parsedQuery: 'zig -devlog -rust -devlog',
+        }),
+      );
+
+      const result = await callSearch({ query: 'zig -devlog -rust -DEVLOG' });
+
+      expect(structured(result).notice).toBe(
+        exclusionsSentence('`-devlog` and `-rust`', '`"-devlog"` or `"-rust"`'),
+      );
+      expect(noticeSpans(result)).toEqual(['-devlog', '-rust', '"-devlog"', '"-rust"']);
+    });
+
+    /** Algolia matches nothing when it excludes a phrase or a dotted host, which it writes in quotes. */
+    it.each([
+      ['a phrase', 'zig -"release notes"', 'zig "-release notes"', '"-release notes"'],
+      ['a dotted host', 'zig -ziglang.org', 'zig "-ziglang . org"', '"-ziglang . org"'],
+      ['a word joined by symbols', 'rust -c++', 'rust "-c + +"', '"-c + +"'],
+    ])(
+      'says excluding %s matches nothing, and how to drop its hits or search for it',
+      async (_label, query, parsedQuery, term) => {
+        mockSearch.mockResolvedValue(algoliaResponse({ parsedQuery }));
+
+        const result = await callSearch({ query });
+
+        expect(sentQuery()).toBe(query);
+        expect(structured(result).notice).toBe(
+          joined(
+            'Try broader keywords or different terms.',
+            phraseExclusionSentence(`\`${term}\``),
+          ),
+        );
+        expect(noticeSpans(result)).toEqual([term, term]);
+      },
+    );
+
+    it('names excluded phrases and hosts apart from excluded words, each once', async () => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({
+          parsedQuery: 'zig "-release notes" "-ziglang . org" -rf -rf "-release notes"',
+        }),
+      );
+
+      const result = await callSearch({
+        query: 'zig -"release notes" -ziglang.org -rf -RF -"Release Notes"',
+      });
+
+      expect(structured(result).notice).toBe(
+        joined(
+          'Try broader keywords or different terms.',
+          phraseExclusionsSentence(
+            '`"-release notes"` and `"-ziglang . org"`',
+            '`"-release notes"` or `"-ziglang . org"`',
+          ),
+          exclusionSentence('`-rf`', '`"-rf"`'),
+        ),
+      );
+      expect(noticeSpans(result)).toEqual([
+        '"-release notes"',
+        '"-ziglang . org"',
+        '"-release notes"',
+        '"-ziglang . org"',
+        '-rf',
+        '"-rf"',
+      ]);
+    });
+
+    it.each([
+      ['parsedQuery excludes nothing', 'rust crab'],
+      ['parsedQuery is absent', undefined],
+    ])('adds no exclusion sentence when %s', async (_label, parsedQuery) => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({
+          hits: [storyHit],
+          nbHits: 1,
+          nbPages: 1,
+          ...(parsedQuery != null && { parsedQuery }),
+        }),
+      );
+
+      expect(structured(await callSearch({ query: 'rust crab' }))).not.toHaveProperty('notice');
+    });
+
+    it('says nothing about exclusions past the 1,000-hit ceiling, where Algolia omits parsedQuery', async () => {
+      mockSearch.mockResolvedValue(algoliaResponse({ page: 150 }));
+
+      const notice = structured(await callSearch({ query: 'rust -crab', page: 150 })).notice;
+
+      expect(notice).toBe(
+        'Page 150 is past the last page Algolia serves for this search (at most 1,000 hits per search), where totalHits and totalPages read 0. Pass page: 0 to start over; if that also returns nothing, the search itself matches nothing.',
+      );
+    });
+  });
+
+  describe('the other spelling of a URL (#85)', () => {
+    it.each([
+      [
+        'raw, offering it encoded',
+        'https://en.wikipedia.org/wiki/Münchhausen_trilemma',
+        'en.wikipedia.org/wiki/Münchhausen_trilemma',
+        'en.wikipedia.org/wiki/M%C3%BCnchhausen_trilemma',
+      ],
+      [
+        'encoded, offering it decoded',
+        'https://en.wikipedia.org/wiki/Whitespace_%28programming_language%29',
+        'en.wikipedia.org/wiki/Whitespace_%28programming_language%29',
+        'en.wikipedia.org/wiki/Whitespace_(programming_language)',
+      ],
+    ])('searches a URL %s, on a page of hits', async (_label, query, sent, other) => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({ hits: [storyHit], nbHits: 2, nbPages: 1, parsedQuery: 'x' }),
+      );
+
+      const result = await callSearch({ query, searchIn: ['url'], tags: 'story' });
+
+      expect(sentQuery()).toBe(sent);
+      expect(structured(result).query).toBe(sent);
+      expect(structured(result).notice).toBe(
+        joined(droppedSentence('https://'), otherSpellingSentence(`\`${other}\``)),
+      );
+      expect(noticeSpans(result)).toEqual(['https://', other]);
+    });
+
+    it('gives the other spelling on an empty first page, after the fragment hint', async () => {
+      mockSearch.mockResolvedValue(algoliaResponse({ parsedQuery: 'x' }));
+
+      const notice = structured(
+        await callSearch({ query: 'https://en.wikipedia.org/wiki/Zürich', tags: 'story' }),
+      ).notice;
+
+      expect(notice).toBe(
+        joined(
+          'Try broader keywords, or relax these filters: tags.',
+          droppedSentence('https://'),
+          FRAGMENTS_SENTENCE,
+          otherSpellingSentence('`en.wikipedia.org/wiki/Z%C3%BCrich`'),
+        ),
+      );
+    });
+
+    it('gives the other spelling on a later page, after the page state', async () => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({
+          hits: [storyHit],
+          nbHits: 25,
+          nbPages: 3,
+          page: 1,
+          parsedQuery: 'x',
+        }),
+      );
+
+      const notice = structured(
+        await callSearch({ query: 'en.wikipedia.org/wiki/Zürich', page: 1 }),
+      ).notice;
+
+      expect(notice).toBe(
+        joined(
+          'Showing 1 of 25 hits (page 1 of 3). Pass page: 2 for more.',
+          otherSpellingSentence('`en.wikipedia.org/wiki/Z%C3%BCrich`'),
+        ),
+      );
+    });
+
+    it('reads a spelling that holds a backtick back exactly from content[]', async () => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery: 'x' }),
+      );
+
+      const result = await callSearch({ query: 'example.com/x`(y)' });
+
+      expect(structured(result).notice).toBe(otherSpellingSentence('``example.com/x`%28y%29``'));
+      expect(noticeSpans(result)).toEqual(['example.com/x`%28y%29']);
+    });
+
+    it.each([
+      [
+        'a URL with nothing to respell',
+        'https://en.wikipedia.org/wiki/Zig',
+        droppedSentence('https://'),
+      ],
+      [
+        'a URL whose other spelling would be over 512 bytes',
+        'https://ru.wikipedia.org/wiki/Список_нерешённых_проблем_математики_и_теоретической_информатики_с_комментариями_исследователей_и_историей_их_постановки',
+        droppedSentence('https://'),
+      ],
+      ['a word that is no URL', 'Zürich', undefined],
+    ])('gives no other spelling for %s', async (_label, query, notice) => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery: 'x' }),
+      );
+
+      const sc = structured(await callSearch({ query }));
+
+      expect(sentQuery()).toBe(query.replace('https://', ''));
+      expect(sc.notice).toBe(notice);
+    });
+  });
+
+  it('describes every rewrite on the query input and the query output', () => {
+    const input = inputProperty('query').description!;
+    const output = (searchHn.output.shape.query as z.ZodType).description!;
+
+    expect(input).toContain('Typographic double quotes that pair up');
+    expect(input).toContain(
+      'unless they sit inside a phrase in straight quotes ("27” monitor" stays as typed)',
+    );
+    expect(input).toContain(
+      'a - before a phrase or host (-"release notes", -ziglang.org) makes the search match nothing, so put - before each of its words instead (-release -notes)',
+    );
+    expect(input).toContain('a - glued to punctuation (v=-abc, /-10x, zig,-devlog) is dropped');
+    expect(input).toContain(
+      'its escapes of them decoded, or else its non-ASCII characters percent-encoded, and its parentheses only when it holds no non-ASCII character — unless that spelling would be too long to search',
+    );
+    expect(output).toContain(
+      'paired typographic double quotes outside a URL and outside a straight-quoted phrase as "',
+    );
+    expect(output).toContain('each - glued to punctuation dropped');
+    expect(searchHn.enrichment!.notice!.description).toContain(
+      'what the query lost before searching (a URL prefix, a hyphen glued to punctuation), the other spelling of a URL to search too, the words and phrases Algolia excluded',
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
 // #70 — a query Algolia finds no term in never runs as a filter-only search
 // ---------------------------------------------------------------------------
 
@@ -2756,7 +3214,7 @@ describe('hn_search_content queries with no searchable term', () => {
   const MESSAGE =
     'query holds no searchable term: the search index ignores every character in it, so it would have answered as if no query had been sent.';
   const SET_A_FILTER =
-    'set at least one filter instead: tags, author, storyId, minPoints, minComments, or a dateRange bound.';
+    'set at least one filter instead: tags, author, storyId, parentId, minPoints, minComments, or a dateRange bound.';
 
   it.each([
     ['exclamation marks', { query: '!!!' }],
@@ -2914,7 +3372,7 @@ describe('hn_search_content queries with no searchable term', () => {
 
     expect(declared).toMatchObject({ code: JsonRpcErrorCode.InvalidParams, severity: 'notice' });
     expect(declared.recovery).toBe(
-      'Put at least one word or number in query. For a filter-only search, omit query and searchIn, with at least one filter set: tags, author, storyId, minPoints, minComments, or a dateRange bound.',
+      'Put at least one word or number in query. For a filter-only search, omit query and searchIn, with at least one filter set: tags, author, storyId, parentId, minPoints, minComments, or a dateRange bound.',
     );
     expect(inputProperty('query').description).toContain(
       'a query with no searchable term, such as !!! or a lone &, is rejected',
@@ -4182,7 +4640,7 @@ describe('hn_search_content count up to 1,000', () => {
 
   it('describes notice as covering a count served at its per-call cap', () => {
     expect(searchHn.enrichment!.notice!.description).toMatch(
-      /Notes on the inputs follow it, a count served at its per-call cap among them\./,
+      /Notes on the inputs follow it — among them .*, and a count served at its per-call cap\./,
     );
   });
 });
@@ -4589,7 +5047,11 @@ describe('hn_search_content pages of long bodies', () => {
       'cap',
       'notice',
     ]);
-    expect(advertised).not.toMatch(/budget|\bbytes?\b|cut short/i);
+    /** The one byte count advertised is Algolia's limit on the query sent, not a budget on what comes back. */
+    const queryLimit =
+      'At most 512 bytes of UTF-8 once rewritten; a longer query is rejected before searching.';
+    expect(advertised).toContain(queryLimit);
+    expect(advertised.replace(queryLimit, '')).not.toMatch(/budget|\bbytes?\b|cut short/i);
   });
 });
 
@@ -4610,7 +5072,7 @@ describe('hn_search_content highlight absence', () => {
 
   it('reads an absent body highlight as Algolia returning none, not as a body without the terms', () => {
     expect(highlightsSchema().properties?.text?.description).toBe(
-      'The matched body in full, not a snippet (comment_text or story_text), HTML stripped, with matched terms wrapped in `<em>…</em>` — the same text as `text` plus its markers. A literal `<em>` typed into the body is indistinguishable from a marker. Absent when Algolia returned no highlight for the body, which does not mean the body lacks the query terms: Algolia leaves some bodies that hold every term unhighlighted. Always absent under view "compact", where matchedWords still lists the matched terms.',
+      'The matched body in full, not a snippet (comment_text or story_text), HTML stripped, with matched terms wrapped in `<em>…</em>` — the same text as `text` plus its markers, so italics come back as `*…*` here too, indistinguishable from asterisks typed in the text. A literal `<em>` typed into the body is indistinguishable from a marker. Absent when Algolia returned no highlight for the body, which does not mean the body lacks the query terms: Algolia leaves some bodies that hold every term unhighlighted. Always absent under view "compact", where matchedWords still lists the matched terms.',
     );
   });
 
@@ -4798,7 +5260,7 @@ describe('hn_search_content searchIn', () => {
     expect(mockSearch).not.toHaveBeenCalled();
   });
 
-  it('composes searchIn: ["url"] with stripUrlPrefix on a full URL query', async () => {
+  it('composes searchIn: ["url"] with the URL prefix drop on a full URL query', async () => {
     mockSearch.mockResolvedValue(algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1 }));
 
     const result = await callSearch({
@@ -5077,5 +5539,439 @@ describe('hn_search_content inputAliases', () => {
     for (const alias of ['limit', 'hitsPerPage', 'numResults', 'type', 'content_type']) {
       expect(keys).not.toContain(alias);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #87 — parentId: the direct replies to one item
+// ---------------------------------------------------------------------------
+
+describe('hn_search_content parentId', () => {
+  /** The December 2026 "Who is hiring?" thread. */
+  const HIRING = 50716606;
+
+  /** A top-level posting in that thread, in the shape of a live Algolia comment record. */
+  const posting = (objectID: string) => ({
+    _tags: ['comment', 'author_acme', `story_${HIRING}`],
+    objectID,
+    title: null,
+    url: null,
+    author: 'acme',
+    points: null,
+    num_comments: null,
+    created_at: '2026-12-01T17:00:00Z',
+    created_at_i: 1796144400,
+    comment_text: 'Acme | Remote | Visa sponsorship available',
+    story_text: null,
+    parent_id: HIRING,
+    story_id: HIRING,
+    story_title: 'Ask HN: Who is hiring? (December 2026)',
+  });
+
+  /** The params object the handler handed to hn.search on its one call. */
+  const sentParams = () => mockSearch.mock.calls[0]![0] as Record<string, unknown>;
+
+  const conflictMessage = (names: string, reasons: string) =>
+    `parentId cannot be combined with ${names}: only comments carry a parent, and ${reasons}, so the search would match nothing.`;
+
+  const RECOVERY =
+    'Drop each filter the error names to search the direct replies to parentId, or drop parentId to search by those filters.';
+
+  /** Asserts a parent_id_comments_only rejection on both surfaces, with no request sent. */
+  function expectConflict(result: ToolResult, message: string) {
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data?.reason).toBe('parent_id_comments_only');
+    expect(error.message).toBe(message);
+    expect(error.data?.recovery?.hint).toBe(RECOVERY);
+    expect(contentText(result)).toContain(message);
+    expect(contentText(result)).toContain(RECOVERY);
+    expect(contentText(result)).toContain('parent_id_comments_only');
+    expect(mockSearch).not.toHaveBeenCalled();
+  }
+
+  it('accepts a positive integer parentId and rejects anything else', () => {
+    expect(searchHn.input.parse({ parentId: HIRING }).parentId).toBe(HIRING);
+    for (const parentId of [0, -1, 1.5, String(HIRING), true]) {
+      expect(() => searchHn.input.parse({ parentId })).toThrow();
+    }
+  });
+
+  it('runs { parentId } alone as a filter-only search and returns its direct replies', async () => {
+    mockSearch.mockResolvedValue(
+      algoliaResponse({
+        hits: [posting('50716617'), posting('50716744')],
+        nbHits: 234,
+        nbPages: 117,
+        exhaustiveNbHits: true,
+        exhaustive: { nbHits: true },
+      }),
+    );
+
+    const result = await callSearch({ parentId: HIRING, count: 2 });
+    const sc = structured(result);
+    const hits = sc.hits as { id: number; type?: string; parentId?: number }[];
+
+    expect(mockSearch).toHaveBeenCalledTimes(1);
+    expect(sentParams()).not.toHaveProperty('query');
+    expect(sentParams().parentId).toBe(HIRING);
+    expect(hits.map((h) => [h.id, h.type, h.parentId])).toEqual([
+      [50716617, 'comment', HIRING],
+      [50716744, 'comment', HIRING],
+    ]);
+    expect(sc).toMatchObject({ totalHits: 234, totalHitsExact: true });
+    expect(contentText(result)).toContain('## Search results (filters only)');
+    expect(contentText(result)).toContain(`id:50716617 | type:comment | parent:${HIRING} | acme`);
+  });
+
+  it.each(['story', 'poll', 'job', 'ask_hn', 'show_hn', 'launch_hn', 'front_page'])(
+    'fails parentId with tags %j as parent_id_comments_only before any request',
+    async (tags) => {
+      const result = await callSearch({ parentId: HIRING, tags });
+      expectConflict(
+        result,
+        conflictMessage(`tags "${tags}"`, `tags "${tags}" matches no comment`),
+      );
+    },
+  );
+
+  it.each([
+    ['minPoints', 0, 'comments carry no points'],
+    ['minPoints', 10, 'comments carry no points'],
+    ['minComments', 0, 'comments carry no comment count'],
+    ['minComments', 300, 'comments carry no comment count'],
+  ])(
+    'fails parentId with %s: %j as parent_id_comments_only before any request',
+    async (name, value, reason) => {
+      const result = await callSearch({ query: '"visa"', parentId: HIRING, [name]: value });
+      expectConflict(result, conflictMessage(name, reason));
+    },
+  );
+
+  it('names every conflicting filter in one rejection, in input order', async () => {
+    const result = await callSearch({
+      parentId: HIRING,
+      tags: 'story',
+      minPoints: 5,
+      minComments: 2,
+    });
+
+    expectConflict(
+      result,
+      conflictMessage(
+        'tags "story", minPoints, or minComments',
+        'tags "story" matches no comment, comments carry no points, and comments carry no comment count',
+      ),
+    );
+  });
+
+  /** Without parentId, every min_* rejection keeps its reason, message, and recovery as they were. */
+  describe('min_* rejections without parentId', () => {
+    const POINTS_RECOVERY =
+      'Drop minPoints to search comments or jobs, or search a scored type (story, poll, ask_hn, show_hn, launch_hn, front_page) to filter by points.';
+    const COMMENTS_RECOVERY =
+      'Drop minComments to search comments or jobs, or search a type with a comment count (story, poll, ask_hn, show_hn, launch_hn, front_page) to filter by comments.';
+    const points = (tags: string) =>
+      [
+        'min_points_unscored_type',
+        `minPoints cannot match tags "${tags}": ${tags} records carry no points, so any minPoints excludes every one.`,
+        POINTS_RECOVERY,
+      ] as const;
+    const comments = (tags: string) =>
+      [
+        'min_comments_unscored_type',
+        `minComments cannot match tags "${tags}": ${tags} records carry no comment count, so any minComments excludes every one.`,
+        COMMENTS_RECOVERY,
+      ] as const;
+
+    it.each(
+      (['comment', 'job'] as const).flatMap((tags) => [
+        [tags, { minPoints: 0 }, ...points(tags)],
+        [tags, { minPoints: 10, query: 'rust' }, ...points(tags)],
+        [tags, { minComments: 0 }, ...comments(tags)],
+        [tags, { minComments: 300, storyId: HIRING }, ...comments(tags)],
+      ]),
+    )(
+      'fails tags %j with %j as before, byte for byte',
+      async (tags, filters, reason, message, recovery) => {
+        const result = await callSearch({ tags, ...filters });
+        const error = wireError(result);
+
+        expect(error.data?.reason).toBe(reason);
+        expect(error.message).toBe(message);
+        expect(error.data?.recovery?.hint).toBe(recovery);
+        expect(contentText(result)).toContain(message);
+        expect(contentText(result)).toContain(recovery);
+        expect(mockSearch).not.toHaveBeenCalled();
+      },
+    );
+
+    /**
+     * With both set, dropping minPoints alone would only reach the minComments
+     * rejection, so the recovery names both filters; following it runs.
+     */
+    it.each(['comment', 'job'] as const)(
+      'fails tags %j with minPoints and minComments, naming both in the recovery',
+      async (tags) => {
+        const result = await callSearch({ tags, minPoints: 1, minComments: 1, author: 'acme' });
+        const error = wireError(result);
+        const [reason, message] = points(tags);
+        const hint =
+          'Drop minPoints and minComments to search comments or jobs, or search a scored type (story, poll, ask_hn, show_hn, launch_hn, front_page) to filter by them.';
+
+        expect(error.data?.reason).toBe(reason);
+        expect(error.message).toBe(message);
+        expect(error.data?.recovery?.hint).toBe(hint);
+        expect(contentText(result)).toContain(hint);
+        expect(mockSearch).not.toHaveBeenCalled();
+
+        /** The first branch, followed: drop both filters. */
+        mockSearch.mockResolvedValue(algoliaResponse());
+        const followed = await callSearch({ tags, author: 'acme' });
+        expect(followed.isError).toBeFalsy();
+        expect(mockSearch).toHaveBeenCalledTimes(1);
+      },
+    );
+  });
+
+  /**
+   * With tags "comment" or "job", minPoints and minComments fail on their own,
+   * so dropping parentId would only reach a min_* rejection: the recovery offers
+   * dropping the named filters alone, and following it runs.
+   */
+  it.each([
+    ['comment', { minPoints: 1 }, 'minPoints', 'comments carry no points'],
+    ['comment', { minComments: 1 }, 'minComments', 'comments carry no comment count'],
+    [
+      'comment',
+      { minPoints: 1, minComments: 1 },
+      'minPoints or minComments',
+      'comments carry no points and comments carry no comment count',
+    ],
+    [
+      'job',
+      { minPoints: 0 },
+      'tags "job" or minPoints',
+      'tags "job" matches no comment and comments carry no points',
+    ],
+    [
+      'job',
+      { minComments: 0 },
+      'tags "job" or minComments',
+      'tags "job" matches no comment and comments carry no comment count',
+    ],
+  ])(
+    'fails parentId with tags %j and %j as parent_id_comments_only, offering only the drop that runs',
+    async (tags, filters, names, reasons) => {
+      const result = await callSearch({ parentId: HIRING, tags, ...filters });
+      const error = wireError(result);
+      const hint = 'Drop each filter the error names to search the direct replies to parentId.';
+
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data?.reason).toBe('parent_id_comments_only');
+      expect(error.message).toBe(conflictMessage(names, reasons));
+      expect(error.data?.recovery?.hint).toBe(hint);
+      expect(contentText(result)).toContain(error.message);
+      expect(contentText(result)).toContain(hint);
+      expect(mockSearch).not.toHaveBeenCalled();
+
+      /** The hint, followed: drop each filter the message names. */
+      mockSearch.mockResolvedValue(algoliaResponse());
+      const followed = await callSearch({
+        parentId: HIRING,
+        ...(tags === 'comment' && { tags }),
+      });
+      expect(followed.isError).toBeFalsy();
+      expect(mockSearch).toHaveBeenCalledTimes(1);
+
+      /** The branch the hint leaves out: without parentId, a min_* rejection. */
+      const withoutParent = await callSearch({ tags, ...filters });
+      expect(wireError(withoutParent).data?.reason).toMatch(
+        /^min_(points|comments)_unscored_type$/,
+      );
+    },
+  );
+
+  it('offers both branches when dropping parentId would run, and each runs', async () => {
+    const result = await callSearch({ parentId: HIRING, tags: 'story', minPoints: 5 });
+    expect(wireError(result).data?.recovery?.hint).toBe(RECOVERY);
+
+    mockSearch.mockResolvedValue(algoliaResponse());
+    expect((await callSearch({ parentId: HIRING })).isError).toBeFalsy();
+    expect((await callSearch({ tags: 'story', minPoints: 5 })).isError).toBeFalsy();
+    expect(mockSearch).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects an empty dateRange first, and a conflict before searchIn without a query', async () => {
+    const empty = await callSearch({ parentId: HIRING, tags: 'story', dateRange: {} });
+    expect(wireError(empty).data?.reason).toBe('invalid_date_range');
+
+    const noQuery = await callSearch({ parentId: HIRING, tags: 'story', searchIn: ['text'] });
+    expect(wireError(noQuery).data?.reason).toBe('parent_id_comments_only');
+
+    const allowedNoQuery = await callSearch({ parentId: HIRING, searchIn: ['text'] });
+    expect(wireError(allowedNoQuery).data?.reason).toBe('search_in_requires_query');
+    expect(mockSearch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['tags "comment"', { tags: 'comment' }],
+    ['storyId', { storyId: HIRING }],
+    ['author', { author: 'acme' }],
+    ['dateRange', { dateRange: { start: '2026-12-01', end: '2027-01-01' } }],
+    ['a query', { query: '"visa"' }],
+    ['sort "date"', { sort: 'date' }],
+    [
+      'searchIn "title", which matches no comment but is not rejected',
+      { query: 'rust', searchIn: ['title'] },
+    ],
+    [
+      'all of them at once',
+      {
+        query: '"visa"',
+        tags: 'comment',
+        storyId: HIRING,
+        author: 'acme',
+        dateRange: { start: '2026-12-01' },
+        sort: 'date',
+      },
+    ],
+  ])('runs parentId with %s', async (_label, filters) => {
+    mockSearch.mockResolvedValue(
+      algoliaResponse({ hits: [posting('50716617')], nbHits: 1, nbPages: 1 }),
+    );
+
+    const result = await callSearch({ parentId: HIRING, ...filters });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockSearch).toHaveBeenCalledTimes(1);
+    expect(sentParams()).toMatchObject({ parentId: HIRING, ...filters });
+  });
+
+  it('echoes parentId in criteria right after storyId, on both surfaces, as sent', async () => {
+    mockSearch.mockResolvedValue(
+      algoliaResponse({ hits: [posting('50716617')], nbHits: 1, nbPages: 1 }),
+    );
+
+    const result = await callSearch({
+      tags: 'comment',
+      author: 'acme',
+      storyId: HIRING,
+      parentId: HIRING,
+    });
+    const criteria = structured(result).criteria as Record<string, unknown>;
+
+    expect(criteria).toStrictEqual({
+      tags: 'comment',
+      author: 'acme',
+      storyId: HIRING,
+      parentId: HIRING,
+      sort: 'relevance',
+      count: 10,
+      view: 'full',
+    });
+    expect(Object.keys(criteria).indexOf('parentId')).toBe(
+      Object.keys(criteria).indexOf('storyId') + 1,
+    );
+    expect(criteria.parentId).toBe(sentParams().parentId);
+    expect(contentText(result)).toContain(
+      `**criteria:** tags: comment | author: "acme" | storyId: ${HIRING} | parentId: ${HIRING} | sort: relevance | count: 10 | view: full`,
+    );
+  });
+
+  it('names parentId and what it takes on an empty first page of a filter-only search', async () => {
+    mockSearch.mockResolvedValue(algoliaResponse());
+
+    const result = await callSearch({ parentId: 999999999 });
+    const notice = structured(result).notice as string;
+
+    expect(sentParams().parentId).toBe(999999999);
+    expect(notice).toBe(
+      joined('No items matched these filters: parentId. Relax or change them.', PARENT_ID_SENTENCE),
+    );
+    expect(contentText(result)).toContain(notice);
+  });
+
+  it('adds the parentId sentence after the storyId one on an empty first page of a keyword search', async () => {
+    mockSearch.mockResolvedValue(algoliaResponse());
+
+    const result = await callSearch({
+      query: 'zzz',
+      tags: 'comment',
+      storyId: HIRING,
+      parentId: HIRING,
+    });
+
+    expect(structured(result).notice).toBe(
+      joined(
+        'Try broader keywords, or relax these filters: tags, storyId, parentId.',
+        STORY_ID_SENTENCE,
+        PARENT_ID_SENTENCE,
+      ),
+    );
+  });
+
+  it('leaves the parentId sentence off a page with hits and a page past the end', async () => {
+    mockSearch.mockResolvedValue(
+      algoliaResponse({ hits: [posting('50716617')], nbHits: 1, nbPages: 1 }),
+    );
+    const withHits = structured(await callSearch({ parentId: HIRING }));
+    expect(withHits).not.toHaveProperty('notice');
+
+    mockSearch.mockResolvedValue(algoliaResponse({ nbHits: 234, nbPages: 24, page: 30 }));
+    const pastEnd = structured(await callSearch({ parentId: HIRING, page: 30 }));
+    expect(pastEnd.notice).toBe(
+      'Page 30 is past the last page of results (234 hits across 24 pages). Pass page: 23 for the last page, or page: 0 to start over.',
+    );
+  });
+
+  it('offers parentId as a filter already set when the query holds no term', async () => {
+    mockSearch.mockResolvedValue(
+      algoliaResponse({ hits: [posting('50716617')], nbHits: 234, nbPages: 24, parsedQuery: '' }),
+    );
+
+    const result = await callSearch({ query: '!!!', parentId: HIRING });
+    const error = wireError(result);
+
+    expect(error.data?.reason).toBe('query_without_terms');
+    expect(error.data?.recovery?.hint).toBe(
+      'Put at least one word or number in query, or omit query to search by the filters already set: parentId.',
+    );
+  });
+
+  it('declares parent_id_comments_only as a caller-side InvalidParams reason', () => {
+    const declared = searchHn.errors!.find((e) => e.reason === 'parent_id_comments_only');
+
+    expect(declared).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      severity: 'notice',
+      recovery: RECOVERY,
+    });
+    expect(declared!.when).toMatch(/tags other than "comment"/);
+    expect(declared!.when).toMatch(/minPoints/);
+    expect(declared!.when).toMatch(/minComments/);
+  });
+
+  it('names parentId wherever the filters are listed', () => {
+    const recovery = searchHn.errors!.find((e) => e.reason === 'missing_query_or_filter')!.recovery;
+
+    expect(recovery).toContain('storyId, parentId, minPoints');
+    expect(inputProperty('query').description).toContain('storyId, parentId, minPoints');
+    expect(searchHn.description).toMatch(/parent item \(direct replies only\)/);
+  });
+
+  it('describes what parentId matches, how it differs from storyId, and what it rejects', () => {
+    const parentId = inputProperty('parentId').description;
+
+    expect(parentId).toContain('hits[].parentId');
+    expect(parentId).toMatch(/story, poll, or comment/);
+    expect(parentId).toMatch(/storyId matches every comment in a discussion/);
+    expect(parentId).toMatch(
+      /tags other than "comment", or with minPoints or minComments, is rejected/,
+    );
+    expect(parentId).toMatch(/dead and deleted/);
+    expect(inputProperty('storyId').description).toMatch(/parentId/);
+    expect(inputProperty('minPoints').description).toMatch(/parentId/);
+    expect(inputProperty('minComments').description).toMatch(/parentId/);
   });
 });

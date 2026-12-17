@@ -7,11 +7,18 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import {
+  codeSpan,
   escapeHighlight,
   escapeInline,
   escapeQuoted,
   quoteBody,
 } from '@/mcp-server/tools/markdown-escape.js';
+import {
+  type DroppedHyphen,
+  excludedTerms,
+  prepareQuery,
+  QUERY_MAX_BYTES,
+} from '@/mcp-server/tools/search-query.js';
 import { clampSize, sizeInput } from '@/mcp-server/tools/size-input.js';
 import { searchAuthorInput } from '@/mcp-server/tools/username-input.js';
 import {
@@ -48,7 +55,7 @@ const SEARCH_TAGS = [
 ] as const;
 
 /** The filters that let a search run without a query, as the descriptions and errors name them. */
-const FILTER_LIST = 'tags, author, storyId, minPoints, minComments, or a dateRange bound';
+const FILTER_LIST = 'tags, author, storyId, parentId, minPoints, minComments, or a dateRange bound';
 
 /** The searchable field groups `searchIn` accepts. */
 const SEARCH_IN_FIELDS = ['title', 'url', 'text'] as const;
@@ -128,23 +135,6 @@ const dateBound = () =>
     )
     .optional();
 
-/** A URL's scheme and `www.`, or a bare leading `www.`. Anchored, so it reads a fixed-length prefix at most. */
-const URL_PREFIX = /^(?:https?:\/\/(?:www\.)?|www\.)/i;
-
-/**
- * Drop the scheme and `www.` from a query that is a URL alone. Algolia requires
- * every token, so `https` and `www` would otherwise have to appear in the
- * submitted URL, and the same page submitted under the other scheme or without
- * `www.` would drop out. A query with whitespace is searched as typed, and so
- * is one the prefix would leave empty.
- */
-export function stripUrlPrefix(query: string): { query: string; droppedPrefix?: string } {
-  if (/\s/.test(query)) return { query };
-  const prefix = URL_PREFIX.exec(query)?.[0];
-  if (prefix == null || prefix.length === query.length) return { query };
-  return { query: query.slice(prefix.length), droppedPrefix: prefix };
-}
-
 /** The search as run: the filters set, then sort, count, and view with their defaults. */
 const searchCriteria = z
   .object({
@@ -158,6 +148,10 @@ const searchCriteria = z
       .optional()
       .describe('Author filter — the username as searched: trimmed, with one leading @ dropped.'),
     storyId: z.number().optional().describe('Discussion filter: a story or poll root id.'),
+    parentId: z
+      .number()
+      .optional()
+      .describe('Direct-reply filter: the story, poll, or comment id whose direct replies match.'),
     minPoints: z.number().optional().describe('Minimum score.'),
     minComments: z.number().optional().describe('Minimum comment count.'),
     dateRange: z
@@ -202,6 +196,7 @@ function renderCriteria(c: SearchCriteria): string {
     c.tags != null ? `tags: ${c.tags}` : null,
     c.author != null ? `author: "${escapeQuoted(c.author)}"` : null,
     c.storyId != null ? `storyId: ${c.storyId}` : null,
+    c.parentId != null ? `parentId: ${c.parentId}` : null,
     c.minPoints != null ? `minPoints: ${c.minPoints}` : null,
     c.minComments != null ? `minComments: ${c.minComments}` : null,
     bounds ? `dateRange: ${bounds.filter(Boolean).join(', ')}` : null,
@@ -216,7 +211,14 @@ function renderCriteria(c: SearchCriteria): string {
 function appliedFilters(
   input: Pick<
     SearchNoticeFacts,
-    'searchIn' | 'tags' | 'author' | 'storyId' | 'minPoints' | 'minComments' | 'dateRange'
+    | 'searchIn'
+    | 'tags'
+    | 'author'
+    | 'storyId'
+    | 'parentId'
+    | 'minPoints'
+    | 'minComments'
+    | 'dateRange'
   >,
 ): string[] {
   const filters: string[] = [];
@@ -224,6 +226,7 @@ function appliedFilters(
   if (input.tags) filters.push('tags');
   if (input.author) filters.push('author');
   if (input.storyId != null) filters.push('storyId');
+  if (input.parentId != null) filters.push('parentId');
   if (input.minPoints != null) filters.push('minPoints');
   if (input.minComments != null) filters.push('minComments');
   if (input.dateRange?.start || input.dateRange?.end) filters.push('dateRange');
@@ -238,11 +241,18 @@ export interface SearchNoticeFacts {
   /** The sentence for a count above its per-call cap. */
   countOverCap?: string | undefined;
   dateRange?: { start?: string | undefined; end?: string | undefined } | undefined;
+  /** Hyphens dropped from the caller's query before searching, in query order. */
+  droppedHyphens?: readonly DroppedHyphen[] | undefined;
   /** The URL prefix dropped from the caller's query before searching. */
   droppedPrefix?: string | undefined;
+  /** Words and phrases Algolia excluded, as its parsedQuery writes them; absent when it returned no parsedQuery. */
+  excludedTerms?: readonly string[] | undefined;
   minComments?: number | undefined;
   minPoints?: number | undefined;
+  /** A URL alone's other spelling, to search as well. */
+  otherSpelling?: string | undefined;
   page: number;
+  parentId?: number | undefined;
   /** The query sent to Algolia; absent for a filter-only search. */
   query?: string | undefined;
   /** Fields the query was restricted to; absent when all fields were searched. */
@@ -308,16 +318,22 @@ function pageStateSentence(facts: SearchNoticeFacts): string | undefined {
     : 'Try broader keywords or different terms.';
 }
 
+/** Values as a list of code spans: `a`, `b`, and `c` — or, as a disjunction, `a`, `b`, or `c`. */
+function codeList(values: readonly string[], type: 'conjunction' | 'disjunction' = 'conjunction') {
+  return new Intl.ListFormat('en', { type }).format(values.map(codeSpan));
+}
+
 /**
- * Sentences an input calls for, in input order: query, tags, author, storyId,
- * count.
+ * The query's own sentences, in the order its rewrites ran: the URL prefix
+ * dropped, the URL's other spelling, the hyphens dropped, then what Algolia
+ * excluded from what was sent — the phrases and hosts, whose exclusion matches
+ * nothing, before the words. Two hyphens with the same excerpt are named once.
  */
-function causeSentences(facts: SearchNoticeFacts): string[] {
-  const emptyFirstPage = facts.shown === 0 && facts.page === 0;
+function querySentences(facts: SearchNoticeFacts, emptyFirstPage: boolean): string[] {
   const sentences: string[] = [];
   if (facts.droppedPrefix != null) {
     sentences.push(
-      `The leading \`${facts.droppedPrefix}\` was dropped from the query, so the URL matches submissions under either scheme, with or without www.`,
+      `The leading ${codeSpan(facts.droppedPrefix)} was dropped from the query, so the URL matches submissions under either scheme, with or without www.`,
     );
     if (emptyFirstPage) {
       sentences.push(
@@ -325,6 +341,44 @@ function causeSentences(facts: SearchNoticeFacts): string[] {
       );
     }
   }
+  if (facts.otherSpelling != null) {
+    sentences.push(
+      `Algolia matches a URL's percent-encoded and plain spellings separately; search ${codeSpan(facts.otherSpelling)} too to reach any submission stored under the other spelling.`,
+    );
+  }
+  if (facts.droppedHyphens?.length) {
+    const excerpts = [...new Set(facts.droppedHyphens.map((hyphen) => hyphen.excerpt))];
+    const one = excerpts.length === 1;
+    sentences.push(
+      `The hyphen${one ? '' : 's'} in ${codeList(excerpts)} ${one ? 'was' : 'were'} dropped from the query, so the word after ${one ? 'it' : 'each'} is searched for; to exclude a word, put a space before its -.`,
+    );
+  }
+  /** Algolia writes an excluded phrase or host in quotes, with the - inside them; the quoted form already searches for it. */
+  const phrases = facts.excludedTerms?.filter((term) => term.startsWith('"')) ?? [];
+  const words = facts.excludedTerms?.filter((term) => !term.startsWith('"')) ?? [];
+  if (phrases.length) {
+    const one = phrases.length === 1;
+    sentences.push(
+      `Algolia read ${codeList(phrases)} as ${one ? 'a phrase or host' : 'phrases or hosts'} to exclude, and a search that excludes one matches nothing: to drop the hits that hold ${one ? 'it' : 'one'}, put - before each of its words, which drops every hit holding any one of them; to search for ${one ? 'it' : 'one'} instead, quote it as ${codeList(phrases, 'disjunction')}.`,
+    );
+  }
+  if (words.length) {
+    const one = words.length === 1;
+    const quoted = words.map((word) => `"${word}"`);
+    sentences.push(
+      `Algolia excluded ${codeList(words)} from the search, so no hit contains the word or phrase after ${one ? 'the' : 'each'} -; to search for ${one ? 'it' : 'one'} instead, quote it as ${codeList(quoted, 'disjunction')}.`,
+    );
+  }
+  return sentences;
+}
+
+/**
+ * Sentences an input calls for, in input order: query, tags, author, storyId,
+ * parentId, count.
+ */
+function causeSentences(facts: SearchNoticeFacts): string[] {
+  const emptyFirstPage = facts.shown === 0 && facts.page === 0;
+  const sentences = querySentences(facts, emptyFirstPage);
   if (
     facts.tags === 'front_page' &&
     (emptyFirstPage || facts.dateRange?.start || facts.dateRange?.end)
@@ -343,6 +397,11 @@ function causeSentences(facts: SearchNoticeFacts): string[] {
       "storyId must be a story or poll root id — take it from hits[].storyId, a poll hit's own id (poll hits carry no storyId), or hn_get_thread: the root item's id, or its item.storyId when the root is a comment. A comment id matches nothing.",
     );
   }
+  if (emptyFirstPage && facts.parentId != null) {
+    sentences.push(
+      'parentId takes a story, poll, or comment id and matches its direct replies only, never replies to replies; for every comment in a discussion, pass storyId with tags "comment" instead.',
+    );
+  }
   if (facts.countOverCap) sentences.push(facts.countOverCap);
   return sentences;
 }
@@ -350,7 +409,7 @@ function causeSentences(facts: SearchNoticeFacts): string[] {
 /**
  * Compose the one `notice` string every search writes. `notice` is last-wins,
  * so each source goes through here: the page-state sentence first, then the
- * cause sentences in input order — query, tags, author, storyId, count. None
+ * cause sentences in input order — query, tags, author, storyId, parentId, count. None
  * replaces another. Undefined when nothing applies — the last page of an
  * uncapped, non-empty search.
  */
@@ -479,7 +538,7 @@ const searchHit = z
       .string()
       .optional()
       .describe(
-        `Body text, HTML stripped: a comment's text, a text post's body, or a job's description. A job description is returned but not keyword-searched or highlighted. Absent when the hit has no body, and always absent under view "compact" — call hn_get_thread with this id to read it.`,
+        `Body text, HTML stripped: a comment's text, a text post's body, or a job's description. Italics come back as \`*…*\`, indistinguishable from asterisks typed in the text. A job description is returned but not keyword-searched or highlighted. A poll's text and a poll option's text are not in the search index, so poll and poll-option hits never carry text even when the item has some — hn_get_thread with the hit's id reads it. Absent when the hit has no body, and always absent under view "compact" — call hn_get_thread with this id to read it.`,
       ),
     highlights: z
       .object({
@@ -493,7 +552,7 @@ const searchHit = z
           .string()
           .optional()
           .describe(
-            'The matched body in full, not a snippet (comment_text or story_text), HTML stripped, with matched terms wrapped in `<em>…</em>` — the same text as `text` plus its markers. A literal `<em>` typed into the body is indistinguishable from a marker. Absent when Algolia returned no highlight for the body, which does not mean the body lacks the query terms: Algolia leaves some bodies that hold every term unhighlighted. Always absent under view "compact", where matchedWords still lists the matched terms.',
+            'The matched body in full, not a snippet (comment_text or story_text), HTML stripped, with matched terms wrapped in `<em>…</em>` — the same text as `text` plus its markers, so italics come back as `*…*` here too, indistinguishable from asterisks typed in the text. A literal `<em>` typed into the body is indistinguishable from a marker. Absent when Algolia returned no highlight for the body, which does not mean the body lacks the query terms: Algolia leaves some bodies that hold every term unhighlighted. Always absent under view "compact", where matchedWords still lists the matched terms.',
           ),
         matchedWords: z
           .array(z.string())
@@ -548,7 +607,7 @@ const searchOutput = z.object({
     .string()
     .optional()
     .describe(
-      'The query that was searched — for a URL query, without its leading scheme and www. Absent for a filter-only search.',
+      'The query exactly as searched, after the rewrites the query input describes: a URL alone without its leading scheme and www., paired typographic double quotes outside a URL and outside a straight-quoted phrase as ", and each - glued to punctuation dropped. Absent for a filter-only search.',
     ),
 });
 
@@ -660,7 +719,7 @@ function formatSearch(result: SearchOutput) {
 
 export const searchHn = tool('hn_search_content', {
   description:
-    'Search Hacker News stories, comments, polls, and jobs via Algolia — by keyword (optionally restricted to title, URL, or body text), by filters alone, or both. Filterable by content type, author, parent story, date range, minimum points, and minimum comment count.',
+    'Search Hacker News stories, comments, polls, and jobs via Algolia — by keyword (optionally restricted to title, URL, or body text), by filters alone, or both. Filterable by content type, author, parent story, parent item (direct replies only), date range, minimum points, and minimum comment count.',
   annotations: { readOnlyHint: true },
   errors: [
     {
@@ -700,6 +759,22 @@ export const searchHn = tool('hn_search_content', {
       when: 'minComments was combined with tags "comment" or "job", record types Algolia stores without a comment count.',
       recovery:
         'Drop minComments to search comments or jobs, or search a type with a comment count (story, poll, ask_hn, show_hn, launch_hn, front_page) to filter by comments.',
+      severity: 'notice',
+    },
+    {
+      reason: 'parent_id_comments_only',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'parentId was combined with tags other than "comment", with minPoints, or with minComments. Only comments carry a parent, and comments carry neither points nor a comment count, so the search could match nothing.',
+      recovery:
+        'Drop each filter the error names to search the direct replies to parentId, or drop parentId to search by those filters.',
+      severity: 'notice',
+    },
+    {
+      reason: 'query_too_long',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: `query is longer than the ${QUERY_MAX_BYTES} bytes of UTF-8 Algolia accepts, measured after the rewrites the query input describes.`,
+      recovery:
+        'Search a few distinctive words from query instead, or a URL without its query string.',
       severity: 'notice',
     },
     {
@@ -760,7 +835,7 @@ export const searchHn = tool('hn_search_content', {
       )
       .optional()
       .describe(
-        `Search terms. Supports simple keywords — Algolia handles stemming and relevance, and a hit must contain every term. Matching is typo-tolerant and the last term also matches as a prefix (zig matches Zigbee); wrap a term in double quotes to match it exactly ("zig"), or put - before one to exclude it ("zig" -devlog). Trimmed before searching; blank or whitespace-only input is rejected, and a query with no searchable term, such as !!! or a lone &, is rejected rather than run as a filter-only search. To find discussions of a page, pass its URL alone: a query with no spaces that starts with http://, https://, or www. is searched without that prefix, so submissions under either scheme, with or without www., all match. Omit for a filter-only search, which needs at least one of ${FILTER_LIST}.`,
+        `Search terms. Supports simple keywords — Algolia handles stemming and relevance, and a hit must contain every term. Matching is typo-tolerant and the last term also matches as a prefix (zig matches Zigbee); wrap a term in double quotes to match it exactly ("zig"), or put - before one to exclude it ("zig" -devlog); a - before a phrase or host (-"release notes", -ziglang.org) makes the search match nothing, so put - before each of its words instead (-release -notes). Typographic double quotes that pair up (“zig”, „zig“, «zig», ＂zig＂) are sent as ", the only quote Algolia reads, unless they sit inside a phrase in straight quotes ("27” monitor" stays as typed), and a - glued to punctuation (v=-abc, /-10x, zig,-devlog) is dropped, since Algolia can read it as excluding the word after it; notice names each hyphen dropped, and every word or phrase Algolia reports it excluded. Trimmed before searching; blank or whitespace-only input is rejected, and a query with no searchable term, such as !!! or a lone &, is rejected rather than run as a filter-only search. At most ${QUERY_MAX_BYTES} bytes of UTF-8 once rewritten; a longer query is rejected before searching. To find discussions of a page, pass its URL alone: a query with no spaces that starts with http://, https://, or www. is searched without that prefix, so submissions under either scheme, with or without www., all match. A URL alone, which includes a bare host and path such as en.wikipedia.org/wiki/Zig, keeps its quote marks as typed; when its path holds non-ASCII characters or parentheses, notice gives the same URL spelled the other way to search too, since Algolia matches the two spellings separately — its escapes of them decoded, or else its non-ASCII characters percent-encoded, and its parentheses only when it holds no non-ASCII character — unless that spelling would be too long to search. Omit for a filter-only search, which needs at least one of ${FILTER_LIST}.`,
       ),
     searchIn: z
       .array(z.enum(SEARCH_IN_FIELDS))
@@ -789,7 +864,15 @@ export const searchHn = tool('hn_search_content', {
       .positive()
       .optional()
       .describe(
-        'Restrict results to one discussion: the id of a story or poll root, combined with the other filters. Pair with tags "comment" to search within a thread. Take it from hits[].storyId, from a poll hit\'s own id (poll hits carry no storyId), or from hn_get_thread — the root item\'s id, or its item.storyId when the root is a comment. A comment id matches nothing.',
+        'Restrict results to one discussion: the id of a story or poll root, combined with the other filters. Pair with tags "comment" to search within a thread: every comment in it, replies to replies included — parentId narrows that to the direct replies to one item. Take it from hits[].storyId, from a poll hit\'s own id (poll hits carry no storyId), or from hn_get_thread — the root item\'s id, or its item.storyId when the root is a comment. A comment id matches nothing.',
+      ),
+    parentId: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe(
+        'Restrict results to the direct replies to one item: the id of a story, poll, or comment, matched against hits[].parentId. storyId matches every comment in a discussion, replies to replies included; parentId matches one level, such as the top-level comments of a story (the postings in a "Who is hiring?" thread) or the replies to one comment. Only comments carry a parent, so combining it with tags other than "comment", or with minPoints or minComments, is rejected, and a query restricted by searchIn to "title" or "url" matches nothing. totalHits counts live replies only: dead and deleted ones are not in the search index, so it can read below the childCount hn_get_thread reports.',
       ),
     sort: z
       .enum(['relevance', 'date'])
@@ -814,7 +897,7 @@ export const searchHn = tool('hn_search_content', {
       .min(0)
       .optional()
       .describe(
-        'Minimum score. Applies to stories and polls, including the ask_hn, show_hn, launch_hn, and front_page subsets. Comments and jobs carry no points in the search index, so any minPoints excludes them — combining it with tags "comment" or "job" is rejected.',
+        'Minimum score. Applies to stories and polls, including the ask_hn, show_hn, launch_hn, and front_page subsets. Comments and jobs carry no points in the search index, so any minPoints excludes them — combining it with tags "comment" or "job" is rejected, as is combining it with parentId, which matches comments only.',
       ),
     minComments: z
       .number()
@@ -822,7 +905,7 @@ export const searchHn = tool('hn_search_content', {
       .min(0)
       .optional()
       .describe(
-        'Minimum comment count. Applies to stories and polls, including the ask_hn, show_hn, launch_hn, and front_page subsets. Any minComments, 0 included, excludes comments, jobs, and poll options, which carry no comment count in the search index, so an untagged search returns only stories and polls — combining it with tags "comment" or "job" is rejected.',
+        'Minimum comment count. Applies to stories and polls, including the ask_hn, show_hn, launch_hn, and front_page subsets. Any minComments, 0 included, excludes comments, jobs, and poll options, which carry no comment count in the search index, so an untagged search returns only stories and polls — combining it with tags "comment" or "job" is rejected, as is combining it with parentId, which matches comments only.',
       ),
     count: sizeInput({
       cap: COUNT_CAP,
@@ -890,7 +973,7 @@ export const searchHn = tool('hn_search_content', {
       .string()
       .optional()
       .describe(
-        'Agent guidance, one string. It opens with the page state: the next page to request while more pages remain, the 1,000-hit ceiling on the last page of a search that matches more, the last valid page when the requested page is past the end, or the filters to relax when a first page comes back empty. Notes on the inputs follow it, a count served at its per-call cap among them. Absent when none applies.',
+        'Agent guidance, one string. It opens with the page state: the next page to request while more pages remain, the 1,000-hit ceiling on the last page of a search that matches more, the last valid page when the requested page is past the end, or the filters to relax when a first page comes back empty. Notes on the inputs follow it — among them what the query lost before searching (a URL prefix, a hyphen glued to punctuation), the other spelling of a URL to search too, the words and phrases Algolia excluded, and a count served at its per-call cap. Absent when none applies.',
       ),
   },
   enrichmentTrailer: {
@@ -912,14 +995,58 @@ export const searchHn = tool('hn_search_content', {
       }
     }
 
-    if (input.minPoints != null && (input.tags === 'comment' || input.tags === 'job')) {
+    const unscoredType = input.tags === 'comment' || input.tags === 'job';
+
+    /** Ahead of the min_* checks, so a call with parentId gets the one reason whose recovery applies to it. */
+    if (input.parentId != null) {
+      /** Each filter no comment can match, in input order, with the reason it matches none. */
+      const conflicts = [
+        input.tags != null && input.tags !== 'comment'
+          ? { name: `tags "${input.tags}"`, reason: `tags "${input.tags}" matches no comment` }
+          : null,
+        input.minPoints != null ? { name: 'minPoints', reason: 'comments carry no points' } : null,
+        input.minComments != null
+          ? { name: 'minComments', reason: 'comments carry no comment count' }
+          : null,
+      ].filter((conflict) => conflict != null);
+      if (conflicts.length > 0) {
+        const names = new Intl.ListFormat('en', { type: 'disjunction' }).format(
+          conflicts.map((c) => c.name),
+        );
+        const reasons = new Intl.ListFormat('en').format(conflicts.map((c) => c.reason));
+        /** Dropping parentId would leave minPoints or minComments on a type that carries neither, which fails a min_* check, so that branch is not offered. */
+        const dropParentFails =
+          unscoredType && (input.minPoints != null || input.minComments != null);
+        throw ctx.fail(
+          'parent_id_comments_only',
+          `parentId cannot be combined with ${names}: only comments carry a parent, and ${reasons}, so the search would match nothing.`,
+          dropParentFails
+            ? {
+                recovery: {
+                  hint: 'Drop each filter the error names to search the direct replies to parentId.',
+                },
+              }
+            : undefined,
+        );
+      }
+    }
+
+    if (input.minPoints != null && unscoredType) {
+      /** With minComments set too, dropping minPoints alone would only reach the minComments rejection, so the hint names both. */
       throw ctx.fail(
         'min_points_unscored_type',
         `minPoints cannot match tags "${input.tags}": ${input.tags} records carry no points, so any minPoints excludes every one.`,
+        input.minComments != null
+          ? {
+              recovery: {
+                hint: 'Drop minPoints and minComments to search comments or jobs, or search a scored type (story, poll, ask_hn, show_hn, launch_hn, front_page) to filter by them.',
+              },
+            }
+          : undefined,
       );
     }
 
-    if (input.minComments != null && (input.tags === 'comment' || input.tags === 'job')) {
+    if (input.minComments != null && unscoredType) {
       throw ctx.fail(
         'min_comments_unscored_type',
         `minComments cannot match tags "${input.tags}": ${input.tags} records carry no comment count, so any minComments excludes every one.`,
@@ -943,7 +1070,13 @@ export const searchHn = tool('hn_search_content', {
 
     const searchIn = input.searchIn ? Array.from(new Set(input.searchIn)) : undefined;
     const restrictSearchableAttributes = searchIn?.flatMap((field) => SEARCH_IN_ATTRIBUTES[field]);
-    const searched = input.query == null ? undefined : stripUrlPrefix(input.query);
+    const prepared = input.query == null ? undefined : prepareQuery(input.query);
+    if (prepared != null && prepared.bytes > QUERY_MAX_BYTES) {
+      throw ctx.fail(
+        'query_too_long',
+        `query would reach the search index as ${prepared.bytes} bytes of UTF-8, over its ${QUERY_MAX_BYTES}-byte limit.`,
+      );
+    }
     const { served: count, sentence: countOverCap } = clampSize(ctx, {
       tool: 'hn_search_content',
       param: 'count',
@@ -953,7 +1086,7 @@ export const searchHn = tool('hn_search_content', {
     const params = {
       ...input,
       count,
-      ...(searched && { query: searched.query }),
+      ...(prepared && { query: prepared.query }),
       ...(searchIn && { searchIn }),
       ...(restrictSearchableAttributes && { restrictSearchableAttributes }),
     };
@@ -961,8 +1094,8 @@ export const searchHn = tool('hn_search_content', {
     const result = await hn.search(params, ctx);
 
     /** An empty parsedQuery means these hits answer the filters alone. Algolia omits it past the ceiling, which says nothing about the query. */
-    if (searched && result.parsedQuery === '') {
-      const { droppedPrefix } = searched;
+    if (prepared && result.parsedQuery === '') {
+      const { droppedPrefix } = prepared;
       const omit = searchIn ? 'omit query and searchIn' : 'omit query';
       const otherFilters = filters.filter((filter) => filter !== 'searchIn');
       const wayOut =
@@ -1000,6 +1133,7 @@ export const searchHn = tool('hn_search_content', {
         ...(params.tags != null && { tags: params.tags }),
         ...(params.author != null && { author: params.author }),
         ...(params.storyId != null && { storyId: params.storyId }),
+        ...(params.parentId != null && { parentId: params.parentId }),
         ...(params.minPoints != null && { minPoints: params.minPoints }),
         ...(params.minComments != null && { minComments: params.minComments }),
         ...((bounds.start != null || bounds.end != null) && {
@@ -1022,7 +1156,12 @@ export const searchHn = tool('hn_search_content', {
     const notice = composeSearchNotice({
       ...params,
       countOverCap,
-      droppedPrefix: searched?.droppedPrefix,
+      droppedHyphens: prepared?.droppedHyphens,
+      droppedPrefix: prepared?.droppedPrefix,
+      /** Past the 1,000-hit ceiling Algolia omits parsedQuery, which says nothing about exclusions. */
+      excludedTerms:
+        prepared && result.parsedQuery != null ? excludedTerms(result.parsedQuery) : undefined,
+      otherSpelling: prepared?.otherSpelling,
       shown,
       page,
       totalHits,

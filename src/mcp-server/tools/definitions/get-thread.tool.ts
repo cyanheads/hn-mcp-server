@@ -117,7 +117,12 @@ const ItemSchema = z
     time: z.number().optional().describe('Unix timestamp.'),
     title: z.string().optional().describe('Story/job/poll title.'),
     url: z.string().optional().describe('External link URL.'),
-    text: z.string().optional().describe('Body text (HTML stripped).'),
+    text: z
+      .string()
+      .optional()
+      .describe(
+        'Body text, HTML stripped. Italics come back as `*…*`, indistinguishable from asterisks typed in the text.',
+      ),
     score: z.number().optional().describe('Upvote count.'),
     descendants: z
       .number()
@@ -182,7 +187,12 @@ const CommentSchema = z
     id: z.number().describe('Comment ID.'),
     by: z.string().optional().describe('Author username.'),
     time: z.number().optional().describe('Unix timestamp.'),
-    text: z.string().optional().describe('Comment text (HTML stripped).'),
+    text: z
+      .string()
+      .optional()
+      .describe(
+        'Comment text, HTML stripped. Italics come back as `*…*`, indistinguishable from asterisks typed in the text.',
+      ),
     depth: z.number().describe('Nesting level (0 = direct reply to root).'),
     parentId: z
       .number()

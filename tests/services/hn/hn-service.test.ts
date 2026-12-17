@@ -21,11 +21,12 @@ import {
   normalizeUrl,
   omittedSentence,
   rateLimitSentence,
+  restoreNumericReferences,
   settlePage,
   stripHtml,
   stripHtmlPreservingEm,
 } from '@/services/hn/hn-service.js';
-import type { HnItem } from '@/services/hn/types.js';
+import type { AlgoliaHit, HnItem } from '@/services/hn/types.js';
 import { expectLinearCpu } from '../../helpers/cpu-time.js';
 import { httpStatus, rejectUnmockedFetch, stall, stubHnApi } from '../../helpers/hn-api-stub.js';
 
@@ -83,8 +84,8 @@ describe('stripHtml', () => {
     expect(stripHtml(null as unknown as string)).toBe('');
   });
 
-  it('strips simple HTML tags', () => {
-    expect(stripHtml('<b>bold</b> and <i>italic</i>')).toBe('bold and italic');
+  it('strips simple HTML tags, rendering italics as *…*', () => {
+    expect(stripHtml('<b>bold</b> and <i>italic</i>')).toBe('bold and *italic*');
   });
 
   it('converts <p> tags to double newlines', () => {
@@ -148,9 +149,9 @@ describe('stripHtmlPreservingEm', () => {
     expect(stripHtmlPreservingEm(html)).toBe('<em>Rust</em> (https://r.dev)');
   });
 
-  it('strips bold/italic/etc but leaves <em> intact', () => {
-    expect(stripHtmlPreservingEm('<b>not bold</b> and <em>match</em> and <i>not italic</i>')).toBe(
-      'not bold and <em>match</em> and not italic',
+  it('strips other tags, renders italics as *…*, and leaves <em> intact', () => {
+    expect(stripHtmlPreservingEm('<b>not bold</b> and <em>match</em> and <i>italic</i>')).toBe(
+      'not bold and <em>match</em> and *italic*',
     );
   });
 
@@ -435,6 +436,139 @@ describe('stripHtmlPreservingEm — links with highlight markers (#25)', () => {
   });
 });
 
+describe('stripHtml / stripHtmlPreservingEm — italics (#88)', () => {
+  /** Item 50600204 as Firebase sends it: an italic first line quoting the comment it answers. */
+  const QUOTING_COMMENT =
+    '<i>Every repair shop has matching paint.</i><p>You might be surprised how untrue this is.  Very few cars are plain-white (say, semi-gloss white like you&#x27;d use on a ceiling).  They mostly all have different amounts of metallic flake or some tinting (subtly silver or gold or pink&#x2F;chamgane, etc).';
+
+  it('opens item 50600204 with its quoted line in *…*', () => {
+    expect(stripHtml(QUOTING_COMMENT)).toBe(
+      "*Every repair shop has matching paint.*\n\nYou might be surprised how untrue this is.  Very few cars are plain-white (say, semi-gloss white like you'd use on a ceiling).  They mostly all have different amounts of metallic flake or some tinting (subtly silver or gold or pink/chamgane, etc).",
+    );
+  });
+
+  it.each([
+    ['a span inside a word', 'a<i>b</i>c', 'a*b*c'],
+    ['whitespace at the edge of a span', 'x <i>c, </i>d', 'x *c, *d'],
+    ['an empty span', 'a<i></i>b', 'a**b'],
+    ['a span across paragraphs', '<i>one<p>two</i>', '*one\n\ntwo*'],
+    [
+      'a span that opens and closes mid-word (item 50886027)',
+      'where the f<i>ck is Rosie?<p>total bullsh</i>t',
+      'where the f*ck is Rosie?\n\ntotal bullsh*t',
+    ],
+    ['adjacent spans', '<i>a</i><i>b</i>', '*a**b*'],
+    ['an uppercase tag', '<I>x</I>', '*x*'],
+    [
+      'literal asterisks beside a span',
+      '2 * 3 and *lit* and <i>it</i>*',
+      '2 * 3 and *lit* and *it**',
+    ],
+    [
+      'a span after a code block that opens the body',
+      '<pre><code>  x\n</code></pre><i>y</i>',
+      '  x\n*y*',
+    ],
+    [
+      'a span around a link to its own URL',
+      '<i><a href="https:&#x2F;&#x2F;x.com&#x2F;a" rel="nofollow">https:&#x2F;&#x2F;x.com&#x2F;a</a></i>',
+      '*https://x.com/a*',
+    ],
+    [
+      'a span around a link with other text',
+      '<i>see <a href="https://x.com/a">the docs</a></i>',
+      '*see the docs (https://x.com/a)*',
+    ],
+    [
+      'a link whose other text is italic',
+      '<a href="https://x.com/a"><i>the docs</i></a>',
+      '*the docs* (https://x.com/a)',
+    ],
+  ])('renders each <i> and </i> as one *: %s', (_label, html, expected) => {
+    expect(stripHtml(html)).toBe(expected);
+    expect(stripHtmlPreservingEm(html)).toBe(expected);
+  });
+
+  it.each([
+    [
+      'a link whose text is its own URL in italics',
+      '<a href="https:&#x2F;&#x2F;x.com&#x2F;a" rel="nofollow"><i>https:&#x2F;&#x2F;x.com&#x2F;a</i></a>',
+      'https://x.com/a',
+    ],
+    ['a typed <i>', 'type &lt;i&gt;x&lt;&#x2F;i&gt; here', 'type <i>x</i> here'],
+    [
+      'a typed <i> and literal asterisks in a code block',
+      '<pre><code>  a &lt;i&gt;b&lt;&#x2F;i&gt; *c*\n</code></pre>',
+      '  a <i>b</i> *c*',
+    ],
+    ['a raw <i> in a code block', '<pre><code>a <i>b</i></code></pre>', 'a <i>b</i>'],
+    ['literal asterisks', '2 * 3 and *lit* and **', '2 * 3 and *lit* and **'],
+    ['other tags', '<b>b</b> <ins>n</ins> <img src=x> <i class="q">q', 'b n  q'],
+  ])('renders %s as before', (_label, html, expected) => {
+    expect(stripHtml(html)).toBe(expected);
+    expect(stripHtmlPreservingEm(html)).toBe(expected);
+  });
+
+  it.each([
+    [
+      'a marked term inside a span (hit 50938818)',
+      '<i><em>mistakes</em></i>',
+      '*<em>mistakes</em>*',
+    ],
+    ['a span inside a marked term', '<em><i>word</i></em>', '<em>*word*</em>'],
+    [
+      'a marked term in a link inside a span',
+      '<i><a href="https:&#x2F;&#x2F;github.com&#x2F;x" rel="nofollow">https:&#x2F;&#x2F;<em>github</em>.com&#x2F;x</a></i>',
+      '*https://<em>github</em>.com/x*',
+    ],
+    [
+      'a marked term beside a span (hit 50922618)',
+      '&quot;behind 83% of global crypto <em>theft</em>&quot; <i>vs</i> &quot;… <em>theft</em><i>s</i>&quot;.<p>The selight of a consonant.',
+      '"behind 83% of global crypto <em>theft</em>" *vs* "… <em>theft</em>*s*".\n\nThe selight of a consonant.',
+    ],
+  ])('keeps highlight markers where they sat: %s', (_label, html, expected) => {
+    expect(stripHtmlPreservingEm(html)).toBe(expected);
+  });
+
+  /** Live hits: each body as Algolia stores it, then its highlight — the body with `<em>` inserted and some entities decoded. */
+  const HIGHLIGHTED: [string, string, string][] = [
+    [
+      '50938818',
+      'Rust is designed to catch <i>mistakes</i>, not to defend against adversarial usage. That&#x27;s what sandboxes and capabilities systems are for. Rust doesn&#x27;t (currently... there are recurring discussions around this to be able to declare &quot;this crate does no IO&quot; and the like) have those things.',
+      "Rust is designed to catch <i><em>mistakes</em></i>, not to defend against adversarial usage. That's what sandboxes and capabilities systems are for. Rust doesn't (currently... there are recurring discussions around this to be able to declare &quot;this crate does no IO&quot; and the like) have those things.",
+    ],
+    [
+      '50938810',
+      'Original full title:<p>House of Lords to be scrapped says PM, as he sets out 10-year plan covering transport, housing and AI<p>That&#x27;s probably over the HN limit, but the next two words are <i>extremely</i> important.',
+      "Original full title:<p>House of Lords to be scrapped says PM, as he sets out 10-year plan covering transport, housing and AI<p>That's probably over the HN limit, but the next two words are <i><em>extremely</em></i> important.",
+    ],
+    [
+      '50938662, a phrase',
+      'Yeah, in many companies the maintenance costs are a huge <i>shadow economy</i>.<p>You are responsible for keeping the application functional, but your maintenance budget is exactly zero.',
+      'Yeah, in many companies the maintenance costs are a huge <i><em>shadow economy</em></i>.<p>You are responsible for keeping the application functional, but your maintenance budget is exactly zero.',
+    ],
+    [
+      '50938662, two words',
+      'Yeah, in many companies the maintenance costs are a huge <i>shadow economy</i>.<p>You are responsible for keeping the application functional, but your maintenance budget is exactly zero.',
+      'Yeah, in many companies the maintenance costs are a huge <i><em>shadow</em> <em>economy</em></i>.<p>You are responsible for keeping the application functional, but your maintenance budget is exactly zero.',
+    ],
+    [
+      '50922618',
+      '&quot;behind 83% of global crypto theft&quot; <i>vs</i> &quot;… theft<i>s</i>&quot;.<p>The selight of a consonant.',
+      '&quot;behind 83% of global crypto <em>theft</em>&quot; <i>vs</i> &quot;… <em>theft</em><i>s</i>&quot;.<p>The selight of a consonant.',
+    ],
+  ];
+
+  it.each(HIGHLIGHTED)(
+    'reads hit %s as its body once the markers are removed',
+    (_id, body, highlight) => {
+      const text = stripHtml(body);
+      expect(text.split('*').length - 1).toBe(body.split(/<\/?i>/).length - 1);
+      expect(stripHtmlPreservingEm(highlight).replace(/<\/?em>/g, '')).toBe(text);
+    },
+  );
+});
+
 describe('stripHtml / stripHtmlPreservingEm — worst-case timing', () => {
   const repeat = (unit: string) => (n: number) =>
     unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
@@ -469,12 +603,270 @@ describe('stripHtml / stripHtmlPreservingEm — worst-case timing', () => {
       'a code block of line breaks and nothing else',
       (n: number) => `<pre><code>${repeat(' \n')(n)}</code></pre>`,
     ],
+    ['repeated <i> with no </i>', repeat('<i>')],
+    ['repeated </i>', repeat('</i>')],
+    [
+      'nested italic openers, <i<i<i…>>>',
+      (n: number) => `${repeat('<i')(n / 2)}${repeat('>')(n / 2)}`,
+    ],
+    ['one long tag that opens like <i', (n: number) => `<i ${repeat('x')(n)}>`],
+    ['italic spans across paragraphs', repeat('<i>a<p>b</i>')],
   ])(
     'stays linear on %s',
     (_label, make) => {
       expectLinearCpu({ make, run });
     },
-    120_000,
+    0,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Algolia highlight values — the numeric references Algolia decodes, put back
+// ---------------------------------------------------------------------------
+
+/**
+ * Live hits whose body typed `<` and `>` as `&#60;` and `&#62;`, which Algolia
+ * decodes in the highlight value: the stored body, the highlight as Algolia
+ * sent it, and that highlight stripped once its references are back. 568652
+ * is whole; the others are excerpts cut at the same place in body and
+ * highlight.
+ */
+const DECODED_BRACKETS: [string, string, string, string][] = [
+  [
+    '568652',
+    '"Go for No"<p>Incorrect model: Success &#60;--- Me ---&#62; Failure\nCorrect model: Me ---&#62; Failure ---&#62; Success<p>More about the book:<p><a href="http://news.ycombinator.com/item?id=415531" rel="nofollow">http://news.ycombinator.com/item?id=415531</a>',
+    '"Go for No"<p><em>Incorrect model</em>: Success <--- Me ---> <em>Failure</em>\nCorrect model: Me ---> <em>Failure</em> ---> Success<p>More about the book:<p><a href="http://news.ycombinator.com/item?id=415531" rel="nofollow">http://news.ycombinator.com/item?id=415531</a>',
+    '"Go for No"\n\n<em>Incorrect model</em>: Success <--- Me ---> <em>Failure</em>\nCorrect model: Me ---> <em>Failure</em> ---> Success\n\nMore about the book:\n\nhttp://news.ycombinator.com/item?id=415531',
+  ],
+  [
+    '415531',
+    'Incorrect model: Success &#60;--- Me ---&#62; Failure<p>Correct model: Me ---&#62; Failure ---&#62; Success',
+    '<em>Incorrect model</em>: Success <--- Me ---> <em>Failure</em><p>Correct model: Me ---> <em>Failure</em> ---> Success',
+    '<em>Incorrect model</em>: Success <--- Me ---> <em>Failure</em>\n\nCorrect model: Me ---> <em>Failure</em> ---> Success',
+  ],
+  [
+    '2233439',
+    "&#60;almost a flame&#62; I have been <i>tempted</i>, in the past, to wildly claim that if you compare Rubinius' relative failure compared to PyPy, Rubinius is kind of a poster-child of Test Driven Development's failure. IE, languages need semi-formal specs, not tests that claims they are a standard (no amount of testing can prove two implementation equivalent). &#60;/almost a flame&#62;<p>&#60;CAVEAT&#62;But listening to the PyPy folks describe their process, I realize this stuff is uber-hard and I'd just like to hear what a real compiler developer would say about this.  &#60;/CAVEAT&#62;",
+    "<almost a <em>flame</em>> I have been <i>tempted</i>, in the past, to wildly claim that if you compare Rubinius' relative failure compared to PyPy, Rubinius is kind of a poster-child of Test Driven Development's failure. IE, languages need semi-formal specs, not tests that claims they are a standard (no amount of testing can prove two implementation equivalent). </almost a <em>flame</em>><p><CAVEAT>But listening to the PyPy folks describe their process, I realize this stuff is uber-hard and I'd just like to hear what a real compiler developer would say about this.  </CAVEAT>",
+    "<almost a <em>flame</em>> I have been *tempted*, in the past, to wildly claim that if you compare Rubinius' relative failure compared to PyPy, Rubinius is kind of a poster-child of Test Driven Development's failure. IE, languages need semi-formal specs, not tests that claims they are a standard (no amount of testing can prove two implementation equivalent). </almost a <em>flame</em>>\n\n<CAVEAT>But listening to the PyPy folks describe their process, I realize this stuff is uber-hard and I'd just like to hear what a real compiler developer would say about this.  </CAVEAT>",
+  ],
+  [
+    '1776204',
+    "who choose to go into tech.  &#60;snark&#62;I suppose there's a first time for everything.&#60;/snark&#62;  I just haven't been convinced by any of the pat explanations so far.",
+    "who choose to go into tech.  <snark>I suppose there's a first time for everything.</<em>snark</em>>  I just haven't been convinced by any of the pat explanations so far.",
+    "who choose to go into tech.  <snark>I suppose there's a first time for everything.</<em>snark</em>>  I just haven't been convinced by any of the pat explanations so far.",
+  ],
+];
+
+const unmark = (text: string) => text.replace(/<\/?em>/g, '');
+
+describe('restoreNumericReferences', () => {
+  it.each(DECODED_BRACKETS)(
+    "gives hit %s's highlight back as its body with the highlight's markers",
+    (_id, body, highlight, stripped) => {
+      const restored = restoreNumericReferences(highlight, body);
+      expect(unmark(restored)).toBe(body);
+      expect(restored.match(/<\/?em>/g)).toEqual(highlight.match(/<\/?em>/g));
+      expect(stripHtmlPreservingEm(restored)).toBe(stripped);
+      expect(unmark(stripped)).toBe(stripHtml(body));
+    },
+  );
+
+  it.each([
+    [
+      'every numeric reference Algolia decodes, decimal and hex, not only < and >',
+      'That&#x27;s 1&#x2F;2 &#x22;off&#x22; &#38;lt;b&#38;gt; &#8238;x',
+      'That\'s 1/2 "<em>off</em>" &lt;b&gt; \u202Ex',
+      'That&#x27;s 1&#x2F;2 &#x22;<em>off</em>&#x22; &#38;lt;b&#38;gt; &#8238;x',
+      'That\'s 1/2 "<em>off</em>" &lt;b&gt; \u202Ex',
+    ],
+    [
+      'a reference its author typed as text, as hit 93948 holds them',
+      '&#38;#1057;&#38;#1053; spells',
+      '&#1057;&#1053; <em>spells</em>',
+      '&#38;#1057;&#38;#1053; <em>spells</em>',
+      '&#1057;&#1053; <em>spells</em>',
+    ],
+    [
+      'references in a code block',
+      '<pre><code>  a &#60; b &#38;lt; c\n</code></pre>',
+      '<pre><code>  <em>a</em> < b &lt; c\n</code></pre>',
+      '<pre><code>  <em>a</em> &#60; b &#38;lt; c\n</code></pre>',
+      '  <em>a</em> < b &lt; c',
+    ],
+    [
+      'numeric references beside named ones and real tags',
+      '&lt;b&gt; <i>x</i> &#60;y&#62;',
+      '&lt;b&gt; <i><em>x</em></i> <y>',
+      '&lt;b&gt; <i><em>x</em></i> &#60;y&#62;',
+      '<b> *<em>x</em>* <y>',
+    ],
+    [
+      'a field that spells a marker in references',
+      '&#60;em&#62;x&#60;/em&#62; and &#60;b&#62;',
+      '<em>x</em> <em>and</em> <b>',
+      '&#60;em&#62;x&#60;/em&#62; <em>and</em> &#60;b&#62;',
+      '<em>x</em> <em>and</em> <b>',
+    ],
+    [
+      'a reference with no ";", which Algolia leaves as typed',
+      'a &#60 b &#60;c&#62;',
+      'a &#60 b <c>',
+      'a &#60 b &#60;c&#62;',
+      'a &#60 b <c>',
+    ],
+  ])('puts back %s', (_label, body, highlight, restored, stripped) => {
+    expect(restoreNumericReferences(highlight, body)).toBe(restored);
+    expect(stripHtmlPreservingEm(restored)).toBe(stripped);
+  });
+
+  it('gives back the value as sent when its field holds no numeric reference', () => {
+    const highlight = 'a &lt;b&gt; <i><em>c</em></i>';
+    expect(restoreNumericReferences(highlight, 'a &lt;b&gt; <i>c</i>')).toBe(highlight);
+    expect(stripHtmlPreservingEm(highlight)).toBe('a <b> *<em>c</em>*');
+  });
+
+  it.each([
+    ['a value longer than its field', 'a &#60;b&#62;', 'a <b>c'],
+    ['a field longer than its value', 'a &#60;b&#62; c', 'a <b>'],
+    ['a character the field does not hold', 'a &#60;b&#62; c', 'a <b> d'],
+    ['a reference shown as some other character', '&#60;b&#62; c', '[b] c'],
+    ['a marker inside a reference', '&#60;b&#62;', '&#<em>60</em>;b>'],
+  ])('gives back the value as sent for %s', (_label, body, highlight) => {
+    expect(restoreNumericReferences(highlight, body)).toBe(highlight);
+  });
+});
+
+describe("HnService.search — highlight values keep their field's numeric references", () => {
+  /** Run the real `search()` against one stubbed Algolia page holding `hits`, and return its hits. */
+  async function searchHits(hits: Partial<AlgoliaHit>[]): Promise<AlgoliaHit[]> {
+    stubHnApi({
+      '/api/v1/search': { hits, hitsPerPage: 20, nbHits: hits.length, nbPages: 1, page: 0 },
+    });
+    const page = await new HnService(1).search(
+      { query: 'x', sort: 'relevance', count: 20, page: 0 },
+      createMockContext(),
+    );
+    return page.hits;
+  }
+
+  it.each(DECODED_BRACKETS)(
+    "returns hit %s's body highlight, which strips to its body plus markers",
+    async (id, body, highlight, stripped) => {
+      const [hit] = await searchHits([
+        {
+          objectID: id,
+          comment_text: body,
+          _highlightResult: {
+            comment_text: { matchLevel: 'full', matchedWords: [], value: highlight },
+          },
+        },
+      ]);
+      expect(stripHtmlPreservingEm(hit?._highlightResult?.comment_text?.value ?? '')).toBe(
+        stripped,
+      );
+    },
+  );
+
+  /** Story 4974451 (excerpt): its stored text typed a paragraph tag as `&#60;p&#62;`. */
+  const STORY_TEXT =
+    'And upon reading further it looks like they only have one data center in the US.&#60;p&#62;What I don&#x27;t understand is why doesn&#x27;t Netflix failover to another datacenter?';
+
+  it('puts back the references of every highlighted field: a story text and a title (hit 12631942)', async () => {
+    const [story, poll] = await searchHits([
+      {
+        objectID: '4974451',
+        story_text: STORY_TEXT,
+        _highlightResult: {
+          story_text: {
+            matchLevel: 'full',
+            matchedWords: ['netflix'],
+            value:
+              "And upon reading further it looks like they only have one data center in the US.<p>What I don't understand is why doesn't <em>Netflix</em> failover to another datacenter?",
+          },
+        },
+      },
+      {
+        objectID: '12631942',
+        title: "Xss  '';--“=&{()}&#x22;",
+        _highlightResult: {
+          title: { matchLevel: 'none', matchedWords: [], value: "Xss  '';--“=&{()}\"" },
+        },
+      },
+    ]);
+
+    expect(stripHtmlPreservingEm(story?._highlightResult?.story_text?.value ?? '')).toBe(
+      "And upon reading further it looks like they only have one data center in the US.<p>What I don't understand is why doesn't <em>Netflix</em> failover to another datacenter?",
+    );
+    expect(poll?._highlightResult?.title?.value).toBe("Xss  '';--“=&{()}&#x22;");
+  });
+
+  it('leaves a highlight as sent when the hit carries no raw text for its field', async () => {
+    const [hit] = await searchHits([
+      {
+        objectID: '1',
+        comment_text: null,
+        _highlightResult: {
+          comment_text: { matchLevel: 'none', matchedWords: [], value: 'a <b> c' },
+        },
+      },
+    ]);
+    expect(hit?._highlightResult?.comment_text?.value).toBe('a <b> c');
+  });
+
+  it('passes a hit with no highlights through unchanged', async () => {
+    const plain = { objectID: '2', title: 'T &#38; U', author: 'a' };
+    expect(await searchHits([plain])).toEqual([plain]);
+  });
+});
+
+describe('restoreNumericReferences — worst-case timing', () => {
+  /** Each timed field's highlight value, keyed by the field. */
+  const values = new Map<string, string>();
+
+  /**
+   * A field about `n` characters long — `fieldUnit` repeated between a head
+   * and a tail — registered with its highlight value: `valueUnit` repeated as
+   * often, between the value's own head and tail.
+   */
+  const field =
+    (
+      fieldUnit: string,
+      valueUnit: string,
+      [fieldHead, valueHead] = ['', ''],
+      [fieldTail, valueTail] = ['', ''],
+    ) =>
+    (n: number) => {
+      const copies = Math.ceil(n / fieldUnit.length);
+      const raw = fieldHead + fieldUnit.repeat(copies) + fieldTail;
+      values.set(raw, valueHead + valueUnit.repeat(copies) + valueTail);
+      return raw;
+    };
+
+  /** A head that puts a numeric reference in the field, so the walk runs. */
+  const AMPERSAND: [string, string] = ['&#38;', '&'];
+
+  const run = (raw: string) => {
+    restoreNumericReferences(values.get(raw) ?? '', raw);
+  };
+
+  it.each([
+    ['every character a decoded "<"', field('&#60;', '<')],
+    ['a marker around every word', field('ab ', '<em>ab</em> ', AMPERSAND)],
+    ['markers the field spells in references', field('&#60;em&#62;', '<em>')],
+    ['repeated "<em" with no ">"', field('<em', '<em', AMPERSAND)],
+    ['one "&#" and a run of digits', field('1', '1', ['&#', '&#'])],
+    ['a run of "&#1" with no ";"', field('&#1', '&#1')],
+    ['one long line ending in a break', field('§1 x', '§1 x', AMPERSAND, ['\ny', '\ny'])],
+    ['line breaks throughout', field('  \r\n', '  \r\n', AMPERSAND)],
+    ['a value that parts from its field at the end', field('&#60;', '<', ['', ''], ['a', 'b'])],
+    ['a field that runs on past its value', field('&#60;', '<', ['', ''], ['abc', ''])],
+  ])(
+    'stays linear on %s',
+    (_label, make) => {
+      expectLinearCpu({ make, run });
+    },
+    0,
   );
 });
 
@@ -1868,6 +2260,48 @@ describe('HnService.search URL construction', () => {
   it('sends minComments: 0 rather than dropping it as unset', async () => {
     const url = await requestedUrl({ minComments: 0 });
     expect(url.searchParams.get('numericFilters')).toBe('num_comments>=0');
+  });
+
+  it('sends parentId alone as parent_id=<id> in numericFilters and adds no tag', async () => {
+    const url = await requestedUrl({ query: undefined, parentId: 50716606 });
+    expect(url.search).toBe('?hitsPerPage=10&page=0&numericFilters=parent_id%3D50716606');
+    expect(url.searchParams.get('numericFilters')).toBe('parent_id=50716606');
+    expect(url.searchParams.has('tags')).toBe(false);
+  });
+
+  it('orders parent_id ahead of points, num_comments, and the created_at_i bounds', async () => {
+    /** The tool rejects parentId beside minPoints or minComments; the service sends whatever it is given. */
+    const url = await requestedUrl({
+      parentId: 50716606,
+      minPoints: 10,
+      minComments: 3,
+      dateRange: { start: '2026-01-01', end: '2026-12-31' },
+    });
+    expect(url.searchParams.get('numericFilters')).toBe(
+      'parent_id=50716606,points>=10,num_comments>=3,created_at_i>1767225600,created_at_i<1798675200',
+    );
+  });
+
+  it('changes only numericFilters when parentId joins a story-scoped comment search', async () => {
+    const base = {
+      query: '"visa"',
+      tags: 'comment',
+      author: 'pg',
+      storyId: 50716606,
+      sort: 'date',
+      dateRange: { start: '2026-12-01' },
+    } as const;
+    const off = await requestedUrl(base);
+    const on = await requestedUrl({ ...base, parentId: 50716606 });
+
+    expect(off.searchParams.get('numericFilters')).toBe('created_at_i>1796083200');
+    expect(on.searchParams.get('numericFilters')).toBe(
+      'parent_id=50716606,created_at_i>1796083200',
+    );
+    expect(on.searchParams.get('tags')).toBe('comment,author_pg,story_50716606');
+    on.searchParams.delete('numericFilters');
+    off.searchParams.delete('numericFilters');
+    expect(on.toString()).toBe(off.toString());
   });
 
   it('omits numericFilters when no filters are set', async () => {

@@ -30,7 +30,12 @@ const userOutput = z.object({
       id: z.string().describe('Username.'),
       karma: z.number().describe('Karma score.'),
       created: z.number().describe('Account creation time (Unix timestamp).'),
-      about: z.string().optional().describe('Self-description (HTML stripped).'),
+      about: z
+        .string()
+        .optional()
+        .describe(
+          'Self-description, HTML stripped. Italics come back as `*…*`, indistinguishable from asterisks typed in the text.',
+        ),
       totalSubmissions: z.number().describe('Total number of submissions.'),
     })
     .describe('User profile.'),
@@ -49,7 +54,12 @@ const userOutput = z.object({
           poll: z.number().optional().describe('For a poll option, the ID of its poll.'),
           title: z.string().optional().describe('Title (stories/jobs/polls).'),
           url: z.string().optional().describe('External link URL.'),
-          text: z.string().optional().describe('Body text (HTML stripped).'),
+          text: z
+            .string()
+            .optional()
+            .describe(
+              'Body text, HTML stripped. Italics come back as `*…*`, indistinguishable from asterisks typed in the text.',
+            ),
           score: z.number().optional().describe('Score/upvotes.'),
           time: z.number().optional().describe('Unix timestamp.'),
           descendants: z
