@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.3](changelog/0.7.x/0.7.3.md) — 2026-12-17
+
+hn_search_content gains parentId for the direct replies to one item, reads pasted URLs and typographic quotes as meant (a hyphen glued to punctuation no longer excludes the word after it), names the other spelling of a URL to search too, and rejects a query over 512 bytes before searching. Bodies on every tool keep italics as *…*.
+
 ## [0.7.2](changelog/0.7.x/0.7.2.md) — 2026-12-15
 
 Text in content[] keeps its Markdown and HTML characters when rendered, notices name missing items and rate-limit waits, oversized counts are served at the per-call cap instead of failing, and searches no longer fail on records with no author or creation time.
