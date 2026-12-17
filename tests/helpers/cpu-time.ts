@@ -61,10 +61,13 @@ export interface LinearCpuCheck {
  * Assert that `run` grows linearly in its input. Sizes double from `from` to
  * `to`, and each size's per-call CPU must stay under `maxMs` before the next
  * size runs, so a quadratic regression fails at a small size in seconds rather
- * than grinding through the large ones. The largest size must then cost less
- * than four times the span over the smallest — 256× across the default 64×
- * span — which a linear function clears with room and a quadratic one cannot.
- * No step-to-step ratio is asserted.
+ * than grinding through the large ones. The smallest input is timed again
+ * beside each larger size, and the largest size must cost less than four times
+ * the span over the slowest of those baseline readings — 256× across the
+ * default 64× span — which a linear function clears with room and a quadratic
+ * one cannot. A baseline timed once can land on a faster core than the sizes
+ * after it, and the slowest reading is the one beside them. No step-to-step
+ * ratio is asserted.
  */
 export function expectLinearCpu({
   from = 5_000,
@@ -73,17 +76,20 @@ export function expectLinearCpu({
   run,
   to = 320_000,
 }: LinearCpuCheck): void {
-  const readings: number[] = [];
+  const baselineInput = make(from);
+  const baselineReadings: number[] = [];
+  let largestMs = Number.NaN;
   let largest = from;
   for (let chars = from; chars <= to; chars *= 2) {
-    const input = make(chars);
+    const input = chars === from ? baselineInput : make(chars);
     const ms = cpuMsPerCall(() => run(input));
     expect(ms, `CPU ms per call at ${chars} characters`).toBeLessThan(maxMs(chars));
-    readings.push(ms);
+    baselineReadings.push(chars === from ? ms : cpuMsPerCall(() => run(baselineInput)));
+    largestMs = ms;
     largest = chars;
   }
 
-  const growth = (readings.at(-1) ?? Number.NaN) / (readings[0] ?? Number.NaN);
+  const growth = largestMs / Math.max(...baselineReadings);
   expect(growth, `CPU growth from ${from} to ${largest} characters`).toBeLessThan(
     (4 * largest) / from,
   );

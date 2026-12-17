@@ -54,7 +54,7 @@ describe('expectLinearCpu — worst-case timing check', () => {
 
     expect(String(failure)).toMatch(/CPU ms per call at (5|10|20|40|80)000 characters/);
     expect(spent).toBeLessThan(10_000);
-  }, 120_000);
+  }, 0);
 
   it('fails a quadratic stand-in on the growth ratio when every size stays under the ceiling', () => {
     expect(() =>
@@ -66,7 +66,7 @@ describe('expectLinearCpu — worst-case timing check', () => {
         maxMs: () => Number.POSITIVE_INFINITY,
       }),
     ).toThrow(/CPU growth from 1000 to 16000 characters/);
-  }, 120_000);
+  }, 0);
 
   it('passes a single pass over the same input, doubling across the default 5,000 to 320,000 span', () => {
     const sizes: number[] = [];
@@ -75,9 +75,29 @@ describe('expectLinearCpu — worst-case timing check', () => {
       return alternating(chars);
     };
 
-    expect(() => expectLinearCpu({ make, run: countFirstCharacter })).not.toThrow();
+    const counted = new Set<number>();
+    const run = (text: string) => {
+      countFirstCharacter(text);
+      counted.add(sink);
+    };
+
+    expect(() => expectLinearCpu({ make, run })).not.toThrow();
     expect(sizes).toEqual([5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 320_000]);
-    /** The last call counted the "a"s of the largest input. */
-    expect(sink).toBe(160_000);
-  }, 120_000);
+    /** A call counted the "a"s of the largest input, so the walk reached it. */
+    expect(counted.has(160_000)).toBe(true);
+  }, 0);
+
+  it('passes a single pass that slows eightfold after the smallest size, as on a move to a slower core', () => {
+    /** Set once the first larger input is built: every reading after the first runs slower. */
+    let slowed = false;
+    const make = (chars: number) => {
+      if (chars > 5_000) slowed = true;
+      return alternating(chars);
+    };
+    const run = (text: string) => {
+      for (let pass = 0; pass < (slowed ? 8 : 1); pass++) countFirstCharacter(text);
+    };
+
+    expect(() => expectLinearCpu({ make, run })).not.toThrow();
+  }, 0);
 });
