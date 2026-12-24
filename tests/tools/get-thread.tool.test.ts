@@ -5028,3 +5028,48 @@ describe('hn_get_thread — id alias for itemId', () => {
     expect(schema.additionalProperties).toBe(false);
   });
 });
+
+// ---------------------------------------------------------------------------
+// #93 — HTTP 408 classification and error contract on hn_get_thread
+// ---------------------------------------------------------------------------
+
+describe('hn_get_thread — HTTP 408 classification (#93)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.mocked(getHnService).mockReturnValue(new HnService(2));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('retries HTTP 408 on the root item 4 times and surfaces upstream_unavailable with retryable: true', async () => {
+    const { requested } = stubHnApi({ '/item/8863.json': httpStatus(408) });
+
+    const pending = runToolContract(getThread, { itemId: 8863, depth: 0 } as never, {
+      context: { errors: getThread.errors },
+    });
+    await vi.advanceTimersByTimeAsync(120_000);
+    const result = await pending;
+
+    expect(requested().filter((p) => p === '/item/8863.json')).toHaveLength(4);
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.data).toMatchObject({
+      upstream: 'HN API',
+      status: 408,
+      reason: 'upstream_unavailable',
+      retryable: true,
+    });
+  });
+
+  it('documents HTTP 408 in errors[] when text', () => {
+    expect(getThread.errors?.find((e) => e.reason === 'upstream_rejected')?.when).toBe(
+      'The HN API answered with a 4xx status other than 408 or 429 — it rejected the request as built.',
+    );
+    expect(getThread.errors?.find((e) => e.reason === 'upstream_unavailable')?.when).toBe(
+      'The HN API answered with HTTP 408 or a 5xx status.',
+    );
+  });
+});

@@ -82,6 +82,8 @@ export interface AlgoliaHit {
   _tags?: string[];
   /** Absent on about 26,900 records HN left bare, tagged `author_None`; nearly all are stories that also lack `title` and `created_at`. */
   author?: string | null;
+  /** Direct reply IDs as of the record's last indexing (`updated_at`), dead and deleted ones included. Present on stories, polls, and replied comments; absent on leaf comments, jobs, and poll options. */
+  children?: number[] | null;
   comment_text?: string | null;
   created_at?: string | null;
   created_at_i?: number | null;

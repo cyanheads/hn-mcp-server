@@ -809,21 +809,27 @@ describe('hn_get_user format', () => {
     const blocks = getUser.format!({
       user: { id: 'pg', karma: 1000, created: 1600000000, totalSubmissions: 2 },
       submissions: [
-        { id: 1, type: 'story', title: 'First Post', score: 42, descendants: 10 },
-        { id: 2, type: 'comment' },
+        { id: 1, type: 'story', title: 'First Post', score: 42, descendants: 10, childCount: 3 },
+        { id: 2, type: 'comment', childCount: 0 },
       ],
     });
     const text = (blocks[0] as { text: string }).text;
 
     expect(text).toContain('### Submissions');
-    expect(text).toContain('**First Post** — id:1 | story | 42 pts | 10 comments');
-    expect(text).toMatch(/\*\*\[comment\]\*\* — id:2(?!\s*\|\s*comment)/);
+    expect(text).toContain('**First Post** — id:1 | story | 42 pts | 10 comments | 3 replies');
+    expect(text).toMatch(/\*\*\[comment\]\*\* — id:2 \| 0 replies(?!\s*\|\s*comment)/);
   });
 
   it.each([
-    { label: 'undefined title', submission: { id: 3, type: 'comment' as const } },
-    { label: 'empty title', submission: { id: 3, type: 'comment' as const, title: '' } },
-    { label: 'real title', submission: { id: 3, type: 'story' as const, title: 'Real' } },
+    { label: 'undefined title', submission: { id: 3, type: 'comment' as const, childCount: 0 } },
+    {
+      label: 'empty title',
+      submission: { id: 3, type: 'comment' as const, title: '', childCount: 0 },
+    },
+    {
+      label: 'real title',
+      submission: { id: 3, type: 'story' as const, title: 'Real', childCount: 0 },
+    },
   ])('always renders the item type exactly once ($label)', ({ submission }) => {
     const blocks = getUser.format!({
       user: { id: 'pg', karma: 1, created: 1600000000, totalSubmissions: 1 },
@@ -972,6 +978,7 @@ describe('hn_get_user — security and edge cases', () => {
           url: 'https://example.com/article',
           score: 42,
           time: 1600001000,
+          childCount: 0,
         },
       ],
     });
@@ -990,6 +997,7 @@ describe('hn_get_user — security and edge cases', () => {
           text: 'Looking for recommendations.',
           score: 10,
           time: 1600001000,
+          childCount: 0,
         },
       ],
     });
@@ -1022,7 +1030,7 @@ describe('hn_get_user — security and edge cases', () => {
 
     const withSubmissions = {
       user: { id: 'u', karma: 1, created: 1, totalSubmissions: 1 },
-      submissions: [{ id: 1, type: 'story' }],
+      submissions: [{ id: 1, type: 'story', childCount: 0 }],
     };
     expect(() => getUser.output.parse(withSubmissions)).not.toThrow();
   });
@@ -1201,7 +1209,7 @@ describe('hn_get_user username: handles, display names, and blank input', () => 
   it('does not blame a username charset error in upstream_rejected when text', () => {
     const entry = getUser.errors?.find((e) => e.reason === 'upstream_rejected');
     expect(entry?.when).toBe(
-      'The HN API answered with a 4xx status other than 429 — it rejected the request as built.',
+      'The HN API answered with a 4xx status other than 408 or 429 — it rejected the request as built.',
     );
   });
 });
@@ -1870,6 +1878,7 @@ describe('hn_get_user — whole submission text at every submissionCount', () =>
           parent: 9,
           text: heavyBody(s.id),
           time: 1600000000,
+          childCount: 0,
         });
         expect(text).toContain(`\n${quoteBody(heavyBody(s.id), '  ')}\n`);
       }
@@ -1885,7 +1894,7 @@ describe('hn_get_user — whole submission text at every submissionCount', () =>
     const { sc, text } = surfaces(await callUser());
 
     expect(sc.submissions).toStrictEqual([
-      { id: 5, type: 'comment', parent: 9, text: huge, time: 1600000000 },
+      { id: 5, type: 'comment', parent: 9, text: huge, time: 1600000000, childCount: 0 },
     ]);
     expect(sc).not.toHaveProperty('notice');
     expect(sc).not.toHaveProperty('truncated');
@@ -1950,10 +1959,255 @@ describe('hn_get_user — whole submission text at every submissionCount', () =>
       'score',
       'time',
       'descendants',
+      'childCount',
     ]);
     expect(submission.text?.description).toBe(
       'Body text, HTML stripped. Italics come back as `*…*`, indistinguishable from asterisks typed in the text.',
     );
     expect(getUser.enrichment?.notice?.description).not.toMatch(/byte|cut text|cut short/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #93 — HTTP 408 classification and error contract on hn_get_user
+// ---------------------------------------------------------------------------
+
+describe('hn_get_user — HTTP 408 classification (#93)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.mocked(getHnService).mockReturnValue(new HnService(2));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('retries HTTP 408 on the user fetch 4 times and surfaces upstream_unavailable with retryable: true', async () => {
+    const { requested } = stubHnApi({ '/user/pg.json': httpStatus(408) });
+
+    const pending = runToolContract(getUser, { username: 'pg' } as never, {
+      context: { errors: getUser.errors },
+    });
+    await vi.advanceTimersByTimeAsync(120_000);
+    const result = await pending;
+
+    expect(requested().filter((p) => p === '/user/pg.json')).toHaveLength(4);
+    expect(result.isError).toBe(true);
+    const error = (
+      result.structuredContent as {
+        error: { code: number; message: string; data: Record<string, unknown> };
+      }
+    ).error;
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.message).toBe('HN API returned HTTP 408.');
+    expect(error.data).toMatchObject({
+      upstream: 'HN API',
+      status: 408,
+      reason: 'upstream_unavailable',
+      retryable: true,
+    });
+    const text = result.content
+      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n');
+    expect(text).toContain('HN API returned HTTP 408.');
+    expect(text).toContain('upstream_unavailable');
+  });
+
+  it('groups an all-408 submission window as upstream_unavailable with retryable: true', async () => {
+    stubHnApi({
+      '/user/pg.json': { id: 'pg', karma: 1, created: 1600000000, submitted: [101, 102] },
+      '/item/101.json': httpStatus(408),
+      '/item/102.json': httpStatus(408),
+    });
+
+    const pending = runToolContract(
+      getUser,
+      { username: 'pg', includeSubmissions: true, submissionCount: 2 } as never,
+      { context: { errors: getUser.errors } },
+    );
+    await vi.advanceTimersByTimeAsync(120_000);
+    const result = await pending;
+
+    expect(result.isError).toBe(true);
+    const error = (
+      result.structuredContent as { error: { code: number; data: Record<string, unknown> } }
+    ).error;
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.data).toMatchObject({
+      upstream: 'HN API',
+      status: 408,
+      reason: 'upstream_unavailable',
+      retryable: true,
+    });
+  });
+
+  it('documents HTTP 408 in errors[] when text', () => {
+    expect(getUser.errors?.find((e) => e.reason === 'upstream_rejected')?.when).toBe(
+      'The HN API answered with a 4xx status other than 408 or 429 — it rejected the request as built.',
+    );
+    expect(getUser.errors?.find((e) => e.reason === 'upstream_unavailable')?.when).toBe(
+      'The HN API answered with HTTP 408 or a 5xx status.',
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #94 — childCount on submissions across every HN item type
+// ---------------------------------------------------------------------------
+
+describe('hn_get_user — submission childCount (#94)', () => {
+  beforeEach(() => {
+    vi.mocked(getHnService).mockReturnValue(new HnService(10));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('populates childCount across story, poll, replied/1-reply/leaf comments, job, and pollopt with zero extra requests', async () => {
+    const submitted = [50467087, 3746692, 50475661, 9999999, 50483709, 49524704, 3746693];
+    const { requested } = stubHnApi({
+      '/user/wildpeaks.json': {
+        id: 'wildpeaks',
+        karma: 420,
+        created: 1600000000,
+        submitted,
+      },
+      '/item/50467087.json': {
+        id: 50467087,
+        type: 'story',
+        by: 'wildpeaks',
+        title: 'Story with replies',
+        score: 100,
+        descendants: 3492,
+        kids: [50477314, 50474166, 50467199],
+        time: 1794524524,
+      },
+      '/item/3746692.json': {
+        id: 3746692,
+        type: 'poll',
+        by: 'wildpeaks',
+        title: 'Poll with parts and kids',
+        score: 50,
+        descendants: 570,
+        parts: [3746693, 3746694, 3746695, 3746696],
+        kids: [3746863, 3746877],
+        time: 1332532969,
+      },
+      '/item/50475661.json': {
+        id: 50475661,
+        type: 'comment',
+        by: 'wildpeaks',
+        parent: 50470488,
+        kids: [50475887, 50476004],
+        text: 'Replied comment',
+        time: 1794524524,
+      },
+      '/item/9999999.json': {
+        id: 9999999,
+        type: 'comment',
+        by: 'wildpeaks',
+        parent: 9999826,
+        kids: [10000042],
+        text: 'Single-reply comment',
+        time: 1438620000,
+      },
+      '/item/50483709.json': {
+        id: 50483709,
+        type: 'comment',
+        by: 'wildpeaks',
+        parent: 50482252,
+        text: 'Leaf comment without kids',
+        time: 1794578892,
+      },
+      '/item/49524704.json': {
+        id: 49524704,
+        type: 'job',
+        by: 'wildpeaks',
+        title: 'Hiring SWE',
+        score: 1,
+        time: 1788282014,
+      },
+      '/item/3746693.json': {
+        id: 3746693,
+        type: 'pollopt',
+        by: 'wildpeaks',
+        poll: 3746692,
+        score: 12,
+        text: 'Option A',
+        time: 1332532970,
+      },
+    });
+
+    const result = await runToolContract(
+      getUser,
+      { username: 'wildpeaks', includeSubmissions: true, submissionCount: 7 } as never,
+      { context: { errors: getUser.errors } },
+    );
+
+    expect(result.isError).toBeFalsy();
+    /** Exactly 1 user request + 7 item requests — zero extra fetches for childCount. */
+    expect(requested()).toHaveLength(1 + submitted.length);
+
+    const sc = result.structuredContent as {
+      submissions: Array<{ id: number; type: string; descendants?: number; childCount: number }>;
+    };
+    expect(sc.submissions.map((s) => [s.id, s.type, s.descendants, s.childCount])).toStrictEqual([
+      [50467087, 'story', 3492, 3],
+      [3746692, 'poll', 570, 2],
+      [50475661, 'comment', undefined, 2],
+      [9999999, 'comment', undefined, 1],
+      [50483709, 'comment', undefined, 0],
+      [49524704, 'job', undefined, 0],
+      [3746693, 'pollopt', undefined, 0],
+    ]);
+
+    const text = result.content
+      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n');
+    expect(text).toContain(
+      '- **Story with replies** — id:50467087 | story | 100 pts | 3492 comments | 3 replies | 2026-11-12 (t:1794524524)',
+    );
+    expect(text).toContain(
+      '- **Poll with parts and kids** — id:3746692 | poll | 50 pts | 570 comments | 2 replies | 2012-03-23 (t:1332532969)',
+    );
+    expect(text).toContain(
+      '- **[comment]** — id:50475661 | parent:50470488 | 2 replies | 2026-11-12 (t:1794524524)',
+    );
+    expect(text).toContain(
+      '- **[comment]** — id:9999999 | parent:9999826 | 1 replies | 2015-08-03 (t:1438620000)',
+    );
+    expect(text).toContain(
+      '- **[comment]** — id:50483709 | parent:50482252 | 0 replies | 2026-11-13 (t:1794578892)',
+    );
+    expect(text).toContain(
+      '- **Hiring SWE** — id:49524704 | job | 1 pts | 0 replies | 2026-09-01 (t:1788282014)',
+    );
+    expect(text).toContain(
+      '- **[pollopt]** — id:3746693 | poll:3746692 | 12 pts | 0 replies | 2012-03-23 (t:1332532970)',
+    );
+  });
+
+  it('requires childCount on submission output schema and excludes poll parts when kids is absent', async () => {
+    const missing = getUser.output.safeParse({
+      user: { id: 'u', karma: 1, created: 1, totalSubmissions: 1 },
+      submissions: [{ id: 1, type: 'comment' }],
+    });
+    expect(missing.success).toBe(false);
+
+    stubHnApi({
+      '/user/pollster.json': { id: 'pollster', karma: 1, created: 1600000000, submitted: [10] },
+      '/item/10.json': { id: 10, type: 'poll', title: 'No replies yet', parts: [11, 12, 13] },
+    });
+    const result = await runToolContract(
+      getUser,
+      { username: 'pollster', includeSubmissions: true } as never,
+      { context: { errors: getUser.errors } },
+    );
+    const sc = result.structuredContent as { submissions: Array<{ childCount: number }> };
+    expect(sc.submissions[0]?.childCount).toBe(0);
   });
 });

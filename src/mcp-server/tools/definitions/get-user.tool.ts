@@ -68,6 +68,11 @@ const userOutput = z.object({
             .describe(
               "HN's count of live comments in the thread (descendants); dead and deleted comments are not counted. Present for stories and polls.",
             ),
+          childCount: z
+            .number()
+            .describe(
+              "Number of direct replies to this item (HN's kids count), dead and deleted ones included; 0 when none. A poll's options (parts) are not counted. On stories and polls, descendants is the full live-comment count while childCount is direct top-level replies.",
+            ),
         })
         .describe('A single submission by the user (story, comment, job, poll, or poll option).'),
     )
@@ -108,6 +113,7 @@ function formatUser(result: UserOutput) {
         s.title ? s.type : null,
         s.score != null ? `${s.score} pts` : null,
         s.descendants != null ? `${s.descendants} comments` : null,
+        `${s.childCount} replies`,
         date,
       ]
         .filter(Boolean)
@@ -138,7 +144,7 @@ export const getUser = tool('hn_get_user', {
     {
       reason: 'upstream_rejected',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'The HN API answered with a 4xx status other than 429 — it rejected the request as built.',
+      when: 'The HN API answered with a 4xx status other than 408 or 429 — it rejected the request as built.',
       recovery: 'Check the input values against this schema; the same input fails identically.',
       thrownBy: 'service',
     },
@@ -154,7 +160,7 @@ export const getUser = tool('hn_get_user', {
     {
       reason: 'upstream_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'The HN API answered with a 5xx status.',
+      when: 'The HN API answered with HTTP 408 or a 5xx status.',
       recovery: 'Retry after a short delay; no input change helps while the upstream is down.',
       retryable: true,
       thrownBy: 'service',
@@ -300,6 +306,7 @@ export const getUser = tool('hn_get_user', {
       score: item.score,
       time: item.time,
       descendants: item.descendants,
+      childCount: item.kids?.length ?? 0,
     }));
 
     ctx.log.info('Fetched user', {

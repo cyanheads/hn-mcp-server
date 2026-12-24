@@ -32,7 +32,7 @@ export const getStories = tool('hn_get_stories', {
     {
       reason: 'upstream_rejected',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'The HN API answered with a 4xx status other than 429 — it rejected the request as built.',
+      when: 'The HN API answered with a 4xx status other than 408 or 429 — it rejected the request as built.',
       recovery: 'Check the input values against this schema; the same input fails identically.',
       thrownBy: 'service',
     },
@@ -48,7 +48,7 @@ export const getStories = tool('hn_get_stories', {
     {
       reason: 'upstream_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'The HN API answered with a 5xx status.',
+      when: 'The HN API answered with HTTP 408 or a 5xx status.',
       recovery: 'Retry after a short delay; no input change helps while the upstream is down.',
       retryable: true,
       thrownBy: 'service',

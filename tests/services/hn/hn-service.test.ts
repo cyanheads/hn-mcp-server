@@ -2140,8 +2140,64 @@ describe('HnService.search URL construction', () => {
       const url = await requestedUrl({ query: '!!!', sort });
       expect(url.searchParams.get('query')).toBe('!!!');
       expect(url.searchParams.get('getRankingInfo')).toBe('1');
+      expect(url.searchParams.has('typoTolerance')).toBe(false);
+      expect(url.searchParams.has('queryType')).toBe(false);
     },
   );
+
+  it.each(['relevance', 'date'] as const)(
+    'sets typoTolerance=false and queryType=prefixNone when urlAlone is true under sort=%s',
+    async (sort) => {
+      const url = await requestedUrl({
+        query: 'en.wikipedia.org/wiki/Zig',
+        urlAlone: true,
+        restrictSearchableAttributes: ['url'],
+        tags: 'story',
+        sort,
+      });
+      expect(url.pathname).toBe(sort === 'date' ? '/api/v1/search_by_date' : '/api/v1/search');
+      expect(url.searchParams.get('query')).toBe('en.wikipedia.org/wiki/Zig');
+      expect(url.searchParams.get('getRankingInfo')).toBe('1');
+      expect(url.searchParams.get('typoTolerance')).toBe('false');
+      expect(url.searchParams.get('queryType')).toBe('prefixNone');
+      expect(url.searchParams.get('restrictSearchableAttributes')).toBe('url');
+      expect(url.searchParams.get('tags')).toBe('story');
+    },
+  );
+
+  it.each(['relevance', 'date'] as const)(
+    'omits typoTolerance and queryType when urlAlone is false under sort=%s',
+    async (sort) => {
+      const url = await requestedUrl({ query: 'zeux.io', urlAlone: false, sort });
+      expect(url.searchParams.has('typoTolerance')).toBe(false);
+      expect(url.searchParams.has('queryType')).toBe(false);
+    },
+  );
+
+  it('omits typoTolerance and queryType when query is absent even if urlAlone is set', async () => {
+    const url = await requestedUrl({ query: undefined, urlAlone: true, tags: 'story' });
+    expect(url.searchParams.has('query')).toBe(false);
+    expect(url.searchParams.has('getRankingInfo')).toBe(false);
+    expect(url.searchParams.has('typoTolerance')).toBe(false);
+    expect(url.searchParams.has('queryType')).toBe(false);
+  });
+
+  it('changes only typoTolerance and queryType when urlAlone joins a search', async () => {
+    const base = {
+      query: 'arxiv.org/abs/2303.08774',
+      restrictSearchableAttributes: ['url'],
+      tags: 'story',
+      sort: 'date',
+    } as const;
+    const off = await requestedUrl(base);
+    const on = await requestedUrl({ ...base, urlAlone: true });
+
+    expect(on.searchParams.get('typoTolerance')).toBe('false');
+    expect(on.searchParams.get('queryType')).toBe('prefixNone');
+    on.searchParams.delete('typoTolerance');
+    on.searchParams.delete('queryType');
+    expect(on.toString()).toBe(off.toString());
+  });
 
   it('builds tags param from tags filter only', async () => {
     const url = await requestedUrl({ tags: 'story' });
@@ -2543,8 +2599,10 @@ describe('HnService — upstream HTTP failures', () => {
     expect((err.cause as McpError).message).toContain('hacker-news.firebaseio.com');
   });
 
-  it('classifies an Algolia 403 as upstream_rejected under the Algolia label', async () => {
-    stubStatus(403, 'forbidden', 'Forbidden');
+  it('classifies an Algolia 403 HTML burst response as upstream_rate_limited in 1 fetch, without leaking URL or body', async () => {
+    stubStatus(403, '<!doctype html><title>403</title>403 Forbidden', 'Forbidden', {
+      'Content-Type': 'text/html',
+    });
 
     const err = await failure(
       new HnService(1).search(
@@ -2553,13 +2611,137 @@ describe('HnService — upstream HTTP failures', () => {
       ),
     );
 
-    /** The code follows the reason, not the framework's status ladder — which maps 403 to Forbidden. */
-    expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(1);
+    expect(err.code).toBe(JsonRpcErrorCode.RateLimited);
     expect(err.message).toBe('Algolia returned HTTP 403.');
     expect(err.data).toMatchObject({
       upstream: 'Algolia',
       status: 403,
+      reason: 'upstream_rate_limited',
+    });
+    expect(err.data).not.toHaveProperty('retryAfter');
+    const hint = hintOf(err);
+    expect(hint).toContain('Wait several seconds');
+    expect(hint).toContain('reduce how often');
+    expect(hint).toMatch(/several minutes.*blocked/i);
+    expect(hint).toMatch(/changing the input will not help/i);
+    const wire = JSON.stringify({ message: err.message, data: err.data });
+    expect(wire).not.toContain('hn.algolia.com');
+    expect(wire).not.toContain('<!doctype html>');
+    expect(wire).not.toContain('403 Forbidden');
+  });
+
+  it.each([
+    ['delta-seconds', ' 45 ', '45', 'retry after 45 seconds'],
+    [
+      'HTTP-date',
+      'Wed, 21 Oct 2099 07:28:00 GMT',
+      'Wed, 21 Oct 2099 07:28:00 GMT',
+      'retry after Wed, 21 Oct 2099 07:28:00 GMT',
+    ],
+  ])(
+    'carries %s Retry-After on an Algolia 403 into data and the hint in 1 fetch',
+    async (_label, rawHeader, expectedRetryAfter, expectedWaitPhrase) => {
+      stubStatus(403, '<!doctype html><title>403</title>403 Forbidden', 'Forbidden', {
+        'Content-Type': 'text/html',
+        'Retry-After': rawHeader,
+      });
+
+      const err = await failure(
+        new HnService(1).search(
+          { query: 'rust', sort: 'relevance', count: 10, page: 0 },
+          createMockContext(),
+        ),
+      );
+
+      expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(1);
+      expect(err.code).toBe(JsonRpcErrorCode.RateLimited);
+      expect(err.data).toMatchObject({
+        upstream: 'Algolia',
+        status: 403,
+        reason: 'upstream_rate_limited',
+        retryAfter: expectedRetryAfter,
+      });
+      const hint = hintOf(err);
+      expect(hint).toContain(expectedWaitPhrase);
+      expect(hint).not.toContain('Wait several seconds');
+      expect(hint).toMatch(/several minutes.*blocked/i);
+      expect(hint).toMatch(/changing the input will not help/i);
+    },
+  );
+
+  const hnItem = (svc: HnService) => svc.fetchItem(8863, createMockContext());
+  const algoliaSearch = (svc: HnService) =>
+    svc.search({ query: 'rust', sort: 'relevance', count: 10, page: 0 }, createMockContext());
+
+  it.each([
+    ['HN API', 400, hnItem],
+    ['HN API', 401, hnItem],
+    ['HN API', 403, hnItem],
+    ['HN API', 404, hnItem],
+    ['Algolia', 400, algoliaSearch],
+    ['Algolia', 404, algoliaSearch],
+  ] as const)('keeps %s HTTP %d on upstream_rejected in 1 fetch', async (upstream, status, run) => {
+    stubStatus(status, 'bad', 'Client Error');
+
+    const err = await failure(run(new HnService(1)));
+
+    expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(1);
+    expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(err.message).toBe(`${upstream} returned HTTP ${status}.`);
+    expect(err.data).toMatchObject({
+      upstream,
+      status,
       reason: 'upstream_rejected',
+    });
+  });
+
+  it.each([
+    ['Algolia', algoliaSearch],
+    ['HN API', hnItem],
+  ] as const)(
+    'retries %s HTTP 408 4 times and classifies it as upstream_unavailable',
+    async (upstream, run) => {
+      vi.useFakeTimers();
+      stubStatus(408, 'request timeout', 'Request Timeout');
+
+      const pending = failure(run(new HnService(1)));
+      await vi.advanceTimersByTimeAsync(120_000);
+      const err = await pending;
+
+      expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(4);
+      expect(err.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(err.message).toBe(`${upstream} returned HTTP 408.`);
+      expect(err.data).toMatchObject({
+        upstream,
+        status: 408,
+        reason: 'upstream_unavailable',
+      });
+    },
+  );
+
+  it('groups an all-408 page in settlePage under upstream_unavailable', async () => {
+    vi.useFakeTimers();
+    stubStatus(408, 'request timeout', 'Request Timeout');
+
+    const pending = new HnService(2).fetchItems([101, 102], createMockContext());
+    await vi.advanceTimersByTimeAsync(120_000);
+    const slots = await pending;
+
+    let thrown: unknown;
+    try {
+      settlePage(slots);
+    } catch (err) {
+      thrown = err;
+    }
+
+    expect(thrown).toBeInstanceOf(McpError);
+    const err = thrown as McpError;
+    expect(err.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(err.data).toMatchObject({
+      upstream: 'HN API',
+      status: 408,
+      reason: 'upstream_unavailable',
     });
   });
 

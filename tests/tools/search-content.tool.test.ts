@@ -17,12 +17,7 @@ import { readCodeSpans } from '../helpers/code-spans.js';
 import { parseStrictLimits } from '../helpers/strict-limits.js';
 
 vi.mock('@/services/hn/hn-service.js', async (importOriginal) => ({
-  dateBoundToEpochMs: (await importOriginal<typeof import('@/services/hn/hn-service.js')>())
-    .dateBoundToEpochMs,
-  dateRangeToEpochSeconds: (await importOriginal<typeof import('@/services/hn/hn-service.js')>())
-    .dateRangeToEpochSeconds,
-  decodeHtmlEntities: (await importOriginal<typeof import('@/services/hn/hn-service.js')>())
-    .decodeHtmlEntities,
+  ...(await importOriginal<typeof import('@/services/hn/hn-service.js')>()),
   getHnService: vi.fn(),
   stripHtml: vi.fn((html: string) => html),
   stripHtmlPreservingEm: vi.fn((html: string) =>
@@ -48,7 +43,7 @@ import {
   composeSearchNotice,
   searchHn,
 } from '@/mcp-server/tools/definitions/search-content.tool.js';
-import { getHnService, stripHtml } from '@/services/hn/hn-service.js';
+import { getHnService, HnService, stripHtml } from '@/services/hn/hn-service.js';
 
 function createMockContext() {
   return createFrameworkMockContext({ errors: searchHn.errors });
@@ -170,6 +165,7 @@ describe('hn_search_content handler', () => {
           author: 'bob',
           points: 5,
           numComments: undefined,
+          childCount: 0,
           createdAt: '2024-01-02T00:00:00Z',
           storyTitle: 'Test Story',
           storyId: 123,
@@ -569,7 +565,7 @@ describe('hn_search_content view projection', () => {
     expect(hit).toMatchObject({ parentId: 401, storyUrl: 'https://example.com/spec' });
     expect(hit.text).toBeUndefined();
     expect(text).toContain(
-      'id:456 | type:comment | parent:401 | bob | 5 pts | 2024-01-02T00:00:00Z\n[story link](<https://example.com/spec>)\n\n> match — terms: context, protocol, story',
+      'id:456 | type:comment | parent:401 | bob | 5 pts | 0 replies | 2024-01-02T00:00:00Z\n[story link](<https://example.com/spec>)\n\n> match — terms: context, protocol, story',
     );
     expect(text).not.toContain('worth reading end to end');
   });
@@ -2197,6 +2193,7 @@ describe('composeSearchNotice', () => {
   const everyCause = {
     query: 'example.com/a',
     droppedPrefix: 'https://www.',
+    urlAlone: true,
     otherSpelling: 'example.com/%C3%BC',
     droppedHyphens: [{ excerpt: '/-a', index: 11 }],
     excludedTerms: ['-rf'],
@@ -2336,6 +2333,55 @@ describe('composeSearchNotice', () => {
         totalPages: 1,
       }),
     ).toBeUndefined();
+  });
+
+  it('adds the fragment hint for a URL alone without a dropped prefix on an empty first page, before otherSpelling', () => {
+    const notice = composeSearchNotice({
+      query: 'en.wikipedia.org/wiki/Zürich',
+      urlAlone: true,
+      otherSpelling: 'en.wikipedia.org/wiki/Z%C3%BCrich',
+      count: 10,
+      shown: 0,
+      page: 0,
+      totalHits: 0,
+      totalPages: 0,
+    });
+
+    expect(notice).toBe(
+      joined(
+        'Try broader keywords or different terms.',
+        FRAGMENTS_SENTENCE,
+        otherSpellingSentence('`en.wikipedia.org/wiki/Z%C3%BCrich`'),
+      ),
+    );
+  });
+
+  it('omits the fragment hint for a URL alone on a non-empty page or past page 0', () => {
+    expect(
+      composeSearchNotice({
+        query: 'paulgraham.com/greatwork.html',
+        urlAlone: true,
+        count: 10,
+        shown: 1,
+        page: 0,
+        totalHits: 1,
+        totalPages: 1,
+      }),
+    ).toBeUndefined();
+
+    expect(
+      composeSearchNotice({
+        query: 'paulgraham.com/greatwork.html',
+        urlAlone: true,
+        count: 10,
+        shown: 0,
+        page: 2,
+        totalHits: 5,
+        totalPages: 1,
+      }),
+    ).toBe(
+      'Page 2 is past the last page of results (5 hits across 1 page). Pass page: 0 for that page.',
+    );
   });
 });
 
@@ -2669,13 +2715,151 @@ describe('hn_search_content URL queries', () => {
     expect(contentText(result)).toContain(notice);
   });
 
-  it('leaves the fragment hint off a zero-hit first page of a query searched as typed', async () => {
+  it('adds the fragment hint to a zero-hit first page of a host-first URL alone, on both surfaces', async () => {
     mockSearch.mockResolvedValue(algoliaResponse());
 
-    const notice = structured(await callSearch({ query: 'paulgraham.com/greatwork.html#notes' }))
-      .notice as string;
+    const result = await callSearch({ query: 'paulgraham.com/greatwork.html#notes' });
+    const notice = structured(result).notice as string;
+
+    expect(notice).toBe(joined('Try broader keywords or different terms.', FRAGMENTS_SENTENCE));
+    expect(contentText(result)).toContain(notice);
+  });
+
+  it('orders the fragment hint before otherSpelling on an empty first page of a host-first URL', async () => {
+    mockSearch.mockResolvedValue(algoliaResponse({ parsedQuery: 'x' }));
+
+    const result = await callSearch({ query: 'en.wikipedia.org/wiki/Zürich' });
+    const notice = structured(result).notice as string;
+
+    expect(notice).toBe(
+      joined(
+        'Try broader keywords or different terms.',
+        FRAGMENTS_SENTENCE,
+        otherSpellingSentence('`en.wikipedia.org/wiki/Z%C3%BCrich`'),
+      ),
+    );
+    expect(contentText(result)).toContain(notice);
+  });
+
+  it.each([
+    'rust',
+    'zeux.io',
+    'https://',
+    'http://',
+    'www.',
+    'https://www.',
+    '"paulgraham.com/greatwork.html#notes"',
+    'paulgraham.com/greatwork.html notes',
+  ])('leaves the fragment hint off a zero-hit first page of non-URL query %j', async (query) => {
+    mockSearch.mockResolvedValue(algoliaResponse());
+
+    const notice = structured(await callSearch({ query })).notice as string;
 
     expect(notice).toBe('Try broader keywords or different terms.');
+  });
+
+  it('omits the fragment hint for a host-first URL on a non-empty page and on page > 0', async () => {
+    mockSearch.mockResolvedValueOnce(
+      algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, page: 0 }),
+    );
+    const nonEmpty = structured(await callSearch({ query: 'paulgraham.com/greatwork.html#notes' }));
+    expect(nonEmpty).not.toHaveProperty('notice');
+
+    mockSearch.mockResolvedValueOnce(algoliaResponse({ nbHits: 1, nbPages: 1, page: 2 }));
+    const pastEnd = structured(
+      await callSearch({ query: 'paulgraham.com/greatwork.html#notes', page: 2 }),
+    ).notice as string;
+    expect(pastEnd).toBe(
+      'Page 2 is past the last page of results (1 hits across 1 page). Pass page: 0 for that page.',
+    );
+  });
+
+  it.each([
+    ['https://arxiv.org/abs/2303.08774', 'arxiv.org/abs/2303.08774'],
+    ['http://zeux.io', 'zeux.io'],
+    ['www.rfc-editor.org/rfc/rfc9110', 'rfc-editor.org/rfc/rfc9110'],
+    ['HTTPS://WWW.PaulGraham.com/greatwork.html', 'PaulGraham.com/greatwork.html'],
+    ['arxiv.org/abs/2303.08774', 'arxiv.org/abs/2303.08774'],
+    ['en.wikipedia.org/wiki/Zig', 'en.wikipedia.org/wiki/Zig'],
+    ['openai.com/o1', 'openai.com/o1'],
+    ['https://www.youtube.com/watch?v=-TLCGUpoD6c', 'youtube.com/watch?v=TLCGUpoD6c'],
+  ])('forwards urlAlone: true to hn.search for URL alone %j', async (query, sent) => {
+    mockSearch.mockResolvedValue(algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1 }));
+
+    const sc = structured(await callSearch({ query, tags: 'story' }));
+
+    expect(mockSearch).toHaveBeenCalledWith(
+      expect.objectContaining({ query: sent, urlAlone: true }),
+      expect.anything(),
+    );
+    expect(sc.criteria).not.toHaveProperty('urlAlone');
+  });
+
+  it.each([
+    'rust',
+    'zeux.io',
+    'https://',
+    'http://',
+    'www.',
+    'https://www.',
+    '"https://arxiv.org/abs/2303.08774"',
+    'https://arxiv.org/abs/2303.08774 notes',
+  ])('omits urlAlone from hn.search params for non-URL query %j', async (query) => {
+    mockSearch.mockResolvedValue(algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1 }));
+
+    await callSearch({ query });
+
+    expect(mockSearch.mock.calls[0]![0]).not.toHaveProperty('urlAlone');
+  });
+
+  it('sends typoTolerance=false and queryType=prefixNone through the real service for URL lookups on both sort modes, and omits them for non-URLs', async () => {
+    vi.mocked(getHnService).mockReturnValue(new HnService(1));
+    const requests: URL[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL) => {
+        requests.push(new URL(url));
+        return Response.json(
+          algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery: 'x' }),
+        );
+      }),
+    );
+
+    try {
+      await callSearch({
+        query: 'https://en.wikipedia.org/wiki/Zig',
+        searchIn: ['url'],
+        tags: 'story',
+        sort: 'relevance',
+      });
+      await callSearch({
+        query: 'en.wikipedia.org/wiki/Zig',
+        searchIn: ['url'],
+        tags: 'story',
+        sort: 'date',
+      });
+      await callSearch({ query: 'zeux.io', tags: 'story' });
+      await callSearch({ query: 'https://', tags: 'story' });
+
+      expect(requests).toHaveLength(4);
+      expect(requests[0]!.pathname).toBe('/api/v1/search');
+      expect(requests[0]!.searchParams.get('query')).toBe('en.wikipedia.org/wiki/Zig');
+      expect(requests[0]!.searchParams.get('typoTolerance')).toBe('false');
+      expect(requests[0]!.searchParams.get('queryType')).toBe('prefixNone');
+
+      expect(requests[1]!.pathname).toBe('/api/v1/search_by_date');
+      expect(requests[1]!.searchParams.get('query')).toBe('en.wikipedia.org/wiki/Zig');
+      expect(requests[1]!.searchParams.get('typoTolerance')).toBe('false');
+      expect(requests[1]!.searchParams.get('queryType')).toBe('prefixNone');
+
+      expect(requests[2]!.searchParams.has('typoTolerance')).toBe(false);
+      expect(requests[2]!.searchParams.has('queryType')).toBe(false);
+
+      expect(requests[3]!.searchParams.has('typoTolerance')).toBe(false);
+      expect(requests[3]!.searchParams.has('queryType')).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('puts next-page guidance before the rewrite disclosure', async () => {
@@ -2862,15 +3046,35 @@ describe('hn_search_content query preparation', () => {
     });
 
     it.each([
-      ['an unpaired mark', '27” monitor vs 32” monitor'],
-      ['quotes in a URL alone', 'example.com/“a”'],
-    ])('sends %s as typed', async (_label, query) => {
+      [
+        'an unpaired mark',
+        '27” monitor vs 32” monitor',
+        '## "27” monitor vs 32” monitor" — search results',
+      ],
+      ['quotes in a URL alone', 'example.com/“a”', '## "example.com/“a”" — search results'],
+      [
+        'typographic quotes enclosing a straight-quoted phrase',
+        '“rust "async" runtime”',
+        '## "“rust \\"async\\" runtime”" — search results',
+      ],
+    ])('sends %s as typed', async (_label, query, heading) => {
       mockSearch.mockResolvedValue(algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1 }));
 
-      const sc = structured(await callSearch({ query }));
+      const result = await callSearch({ query });
+      const sc = structured(result);
 
       expect(sentQuery()).toBe(query);
       expect(sc.query).toBe(query);
+      expect(contentText(result)).toContain(heading);
+    });
+
+    it('maps a clean typographic pair after one skipped around straight quotes', async () => {
+      mockSearch.mockResolvedValue(algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1 }));
+
+      const sc = structured(await callSearch({ query: '«a "b" c» «d»' }));
+
+      expect(sentQuery()).toBe('«a "b" c» "d"');
+      expect(sc.query).toBe('«a "b" c» "d"');
     });
   });
 
@@ -3177,8 +3381,10 @@ describe('hn_search_content query preparation', () => {
 
     expect(input).toContain('Typographic double quotes that pair up');
     expect(input).toContain(
-      'unless they sit inside a phrase in straight quotes ("27” monitor" stays as typed)',
+      'unless they sit inside or enclose a phrase in straight quotes ("27” monitor" and “rust "async" runtime” stay as typed)',
     );
+    expect(input).toContain('typo tolerance and prefix matching off');
+    expect(input).toContain('tokenized words');
     expect(input).toContain(
       'a - before a phrase or host (-"release notes", -ziglang.org) makes the search match nothing, so put - before each of its words instead (-release -notes)',
     );
@@ -3187,7 +3393,7 @@ describe('hn_search_content query preparation', () => {
       'its escapes of them decoded, or else its non-ASCII characters percent-encoded, and its parentheses only when it holds no non-ASCII character — unless that spelling would be too long to search',
     );
     expect(output).toContain(
-      'paired typographic double quotes outside a URL and outside a straight-quoted phrase as "',
+      'paired typographic double quotes outside a URL that neither sit inside nor enclose a straight-quoted phrase as "',
     );
     expect(output).toContain('each - glued to punctuation dropped');
     expect(searchHn.enrichment!.notice!.description).toContain(
@@ -3363,7 +3569,15 @@ describe('hn_search_content queries with no searchable term', () => {
 
     expect(wireError(result).data?.reason).toBe('query_without_terms');
     expect(requests.map((url) => Object.fromEntries(url.searchParams))).toEqual([
-      { query: '!!!', getRankingInfo: '1', hitsPerPage: '10', page: '0', tags: 'launch_hn' },
+      {
+        query: '!!!',
+        getRankingInfo: '1',
+        typoTolerance: 'false',
+        queryType: 'prefixNone',
+        hitsPerPage: '10',
+        page: '0',
+        tags: 'launch_hn',
+      },
     ]);
   });
 
@@ -3519,7 +3733,7 @@ describe('hn_search_content front_page scope', () => {
     ],
     [
       'a keyword search',
-      { query: 'paulgraham.com/greatwork.html', tags: 'front_page' },
+      { query: 'great work', tags: 'front_page' },
       'Try broader keywords, or relax these filters: tags.',
     ],
   ])(
@@ -3534,6 +3748,25 @@ describe('hn_search_content front_page scope', () => {
       expect(contentText(result)).toContain(notice);
     },
   );
+
+  it('orders the fragment hint before the front_page sentence on an empty first page of a host-first URL', async () => {
+    mockSearch.mockResolvedValue(algoliaResponse());
+
+    const result = await callSearch({
+      query: 'paulgraham.com/greatwork.html',
+      tags: 'front_page',
+    });
+    const notice = structured(result).notice as string;
+
+    expect(notice).toBe(
+      joined(
+        'Try broader keywords, or relax these filters: tags.',
+        FRAGMENTS_SENTENCE,
+        FRONT_PAGE_SENTENCE,
+      ),
+    );
+    expect(contentText(result)).toContain(notice);
+  });
 
   it('adds the front_page sentence to a non-empty last page when dateRange is set', async () => {
     mockSearch.mockResolvedValue(algoliaResponse({ hits: pageOf(3), nbHits: 3, nbPages: 1 }));
@@ -3971,7 +4204,7 @@ describe('hn_search_content hit types', () => {
       "### Ask HN: Why Isn't My Average Calculated?\nid:3747180 | type:story | GreekOphion | 2 pts | 0 comments | 2012-03-23T20:42:49Z",
     );
     expect(text).toContain(
-      '### Comment on "Test Story" (story id:123)\nid:456 | type:comment | bob | 5 pts | 2024-01-02T00:00:00Z',
+      '### Comment on "Test Story" (story id:123)\nid:456 | type:comment | bob | 5 pts | 0 replies | 2024-01-02T00:00:00Z',
     );
     expect(text).toContain(
       '### Poll HN: Is there a skill to coding with AI?\nid:49986710 | type:poll | jv22222 | 6 pts | 8 comments | 2026-10-07T01:20:57Z',
@@ -4039,8 +4272,8 @@ describe('hn_search_content hit types', () => {
       [
         'a comment',
         authorlessComment,
-        { id: 48676236, type: 'comment', parentId: 48668727, storyId: 48631366 },
-        '### Comment on "Dostoyevsky isn\'t difficult" (story id:48631366)\nid:48676236 | type:comment | parent:48668727 | unknown | 2026-06-25T16:59:05Z | indexed:',
+        { id: 48676236, type: 'comment', parentId: 48668727, storyId: 48631366, childCount: 0 },
+        '### Comment on "Dostoyevsky isn\'t difficult" (story id:48631366)\nid:48676236 | type:comment | parent:48668727 | unknown | 0 replies | 2026-06-25T16:59:05Z | indexed:',
       ],
     ])('returns %s, and the hits around it', async (_label, record, fields, rendered) => {
       const { hits, text } = await hitsOf([askHnHit, record, jobHit], { author: 'x' });
@@ -4138,7 +4371,7 @@ describe('hn_search_content hit types', () => {
       ]);
       expect(text.split('\n').filter((line) => line.startsWith('id:'))).toEqual([
         'id:3747180 | type:story | GreekOphion | 2 pts | 0 comments | 2012-03-23T20:42:49Z | indexed:2026-12-11T01:10:24Z',
-        'id:456 | type:comment | bob | 5 pts | 2024-01-02T00:00:00Z | indexed:2026-12-11T01:10:24Z',
+        'id:456 | type:comment | bob | 5 pts | 0 replies | 2024-01-02T00:00:00Z | indexed:2026-12-11T01:10:24Z',
         'id:49986710 | type:poll | jv22222 | 6 pts | 8 comments | 2026-10-07T01:20:57Z | indexed:2026-12-11T01:10:24Z',
         'id:49524704 | type:job | R_R | 2026-09-01T17:00:14Z | indexed:2026-12-11T01:10:24Z',
         'id:3746728 | type:pollopt | GreekOphion | 193 pts | 2012-03-23T19:19:37Z | indexed:2026-12-11T01:10:24Z',
@@ -4192,7 +4425,7 @@ describe('hn_search_content hit types', () => {
     expect(description).toMatch(/does not mean points or numComments are out of date/);
     expect(description).toMatch(/hn_get_thread with this id and depth 0/);
     expect(inputProperty('view').description).toContain(
-      '(id, type, title, url, domain, author, points, numComments, createdAt, indexUpdatedAt, storyTitle, storyId, parentId, storyUrl, title highlight, matchedWords)',
+      '(id, type, title, url, domain, author, points, numComments, childCount, createdAt, indexUpdatedAt, storyTitle, storyId, parentId, storyUrl, title highlight, matchedWords)',
     );
     /** A poll option carries its index update time too, so its record holds more than one date. */
     expect(inputProperty('tags').description).toContain(
@@ -4283,7 +4516,7 @@ describe('hn_search_content comment parentId and storyUrl', () => {
     expect(hits[0]).toMatchObject({ id: 50349000, parentId: 50338728, storyId: 50338728 });
     expect(hits[0]).not.toHaveProperty('storyUrl');
     expect(text).toContain(
-      'id:50349000 | type:comment | parent:50338728 | bob | 5 pts | 2024-01-02T00:00:00Z\n> ```\n> This is a comment',
+      'id:50349000 | type:comment | parent:50338728 | bob | 5 pts | 0 replies | 2024-01-02T00:00:00Z\n> ```\n> This is a comment',
     );
   });
 
@@ -4302,7 +4535,7 @@ describe('hn_search_content comment parentId and storyUrl', () => {
 
     expect(hits[0]!.storyUrl).toBe('https://example.com/post');
     expect(text).toContain(
-      'parent:50349000 | bob | 5 pts | 2024-01-02T00:00:00Z\n[story link](<https://example.com/post>)\n> ```\n> This is a comment',
+      'parent:50349000 | bob | 5 pts | 0 replies | 2024-01-02T00:00:00Z\n[story link](<https://example.com/post>)\n> ```\n> This is a comment',
     );
   });
 
@@ -4722,6 +4955,7 @@ describe('hn_search_content pages of long bodies', () => {
             type: 'comment',
             author: 'bob',
             points: 5,
+            childCount: 0,
             createdAt: '2024-01-02T00:00:00Z',
             storyTitle: 'Test Story',
             storyId: 123,
@@ -4746,6 +4980,7 @@ describe('hn_search_content pages of long bodies', () => {
             type: 'comment',
             author: 'bob',
             points: 5,
+            childCount: 0,
             createdAt: '2024-01-02T00:00:00Z',
             storyTitle: 'Test Story',
             storyId: 123,
@@ -4772,7 +5007,7 @@ describe('hn_search_content pages of long bodies', () => {
           '## "lisp" — search results',
           '',
           '### Comment on "Test Story" (story id:123)',
-          'id:11 | type:comment | parent:123 | bob | 5 pts | 2024-01-02T00:00:00Z',
+          'id:11 | type:comment | parent:123 | bob | 5 pts | 0 replies | 2024-01-02T00:00:00Z',
           LISP_STORY_LINK,
           '',
           '> match — terms: lisp',
@@ -4784,7 +5019,7 @@ describe('hn_search_content pages of long bodies', () => {
           '> match — title: <em>Lisp</em> in Small Pieces | terms: lisp',
           '',
           '### Comment on "Test Story" (story id:123)',
-          'id:12 | type:comment | parent:123 | bob | 5 pts | 2024-01-02T00:00:00Z',
+          'id:12 | type:comment | parent:123 | bob | 5 pts | 0 replies | 2024-01-02T00:00:00Z',
           LISP_STORY_LINK,
           '',
           '> match — terms: lisp',
@@ -4844,6 +5079,7 @@ describe('hn_search_content pages of long bodies', () => {
             type: 'comment',
             author: 'bob',
             points: 5,
+            childCount: 0,
             createdAt: '2024-01-02T00:00:00Z',
             storyTitle: 'Test Story',
             storyId: 123,
@@ -4869,6 +5105,7 @@ describe('hn_search_content pages of long bodies', () => {
             type: 'comment',
             author: 'bob',
             points: 5,
+            childCount: 0,
             createdAt: '2024-01-02T00:00:00Z',
             storyTitle: 'Test Story',
             storyId: 123,
@@ -4896,7 +5133,7 @@ describe('hn_search_content pages of long bodies', () => {
           '## "lisp" — search results',
           '',
           '### Comment on "Test Story" (story id:123)',
-          'id:11 | type:comment | parent:123 | bob | 5 pts | 2024-01-02T00:00:00Z',
+          'id:11 | type:comment | parent:123 | bob | 5 pts | 0 replies | 2024-01-02T00:00:00Z',
           LISP_STORY_LINK,
           '> ```',
           `> ${A}`,
@@ -4914,7 +5151,7 @@ describe('hn_search_content pages of long bodies', () => {
           '> match — title: <em>Lisp</em> in Small Pieces | terms: lisp',
           '',
           '### Comment on "Test Story" (story id:123)',
-          'id:12 | type:comment | parent:123 | bob | 5 pts | 2024-01-02T00:00:00Z',
+          'id:12 | type:comment | parent:123 | bob | 5 pts | 0 replies | 2024-01-02T00:00:00Z',
           LISP_STORY_LINK,
           '> ```',
           `> ${C}`,
@@ -4961,6 +5198,7 @@ describe('hn_search_content pages of long bodies', () => {
             type: 'comment',
             author: 'bob',
             points: 5,
+            childCount: 0,
             createdAt: '2024-01-02T00:00:00Z',
             storyTitle: 'Test Story',
             storyId: 123,
@@ -5026,6 +5264,7 @@ describe('hn_search_content pages of long bodies', () => {
       'author',
       'points',
       'numComments',
+      'childCount',
       'createdAt',
       'indexUpdatedAt',
       'storyTitle',
@@ -5973,5 +6212,297 @@ describe('hn_search_content parentId', () => {
     expect(inputProperty('storyId').description).toMatch(/parentId/);
     expect(inputProperty('minPoints').description).toMatch(/parentId/);
     expect(inputProperty('minComments').description).toMatch(/parentId/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #93 — Algolia 403 and HTTP 408 classification through the tool boundary
+// ---------------------------------------------------------------------------
+
+describe('hn_search_content — Algolia 403 and HTTP 408 classification (#93)', () => {
+  function stubAlgolia(status: number, body: string, headers?: Record<string, string>) {
+    const spy = vi.fn(async () => new Response(body, { status, ...(headers && { headers }) }));
+    vi.stubGlobal('fetch', spy);
+    return spy;
+  }
+
+  beforeEach(() => {
+    vi.mocked(getHnService).mockReturnValue(new HnService(1));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('surfaces Algolia 403 (HTML, no Retry-After) as upstream_rate_limited with retryable: true in 1 fetch', async () => {
+    const spy = stubAlgolia(403, '<!doctype html><title>403</title>403 Forbidden', {
+      'Content-Type': 'text/html',
+    });
+
+    const result = await callSearch({ query: 'rust' });
+    const error = wireError(result);
+    const text = contentText(result);
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
+    expect(error.message).toBe('Algolia returned HTTP 403.');
+    expect(error.data).toMatchObject({
+      upstream: 'Algolia',
+      status: 403,
+      reason: 'upstream_rate_limited',
+      retryable: true,
+    });
+    expect(error.data).not.toHaveProperty('retryAfter');
+    expect(text).toContain('Algolia returned HTTP 403.');
+    expect(text).toContain('upstream_rate_limited');
+    expect(text).toMatch(/several minutes.*blocked/i);
+    expect(text).not.toContain('<!doctype html>');
+    expect(text).not.toContain('hn.algolia.com');
+  });
+
+  it('surfaces Algolia 403 with Retry-After on both surfaces in 1 fetch', async () => {
+    const spy = stubAlgolia(403, '<!doctype html><title>403</title>403 Forbidden', {
+      'Content-Type': 'text/html',
+      'Retry-After': '30',
+    });
+
+    const result = await callSearch({ query: 'rust' });
+    const error = wireError(result);
+    const text = contentText(result);
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
+    expect(error.data).toMatchObject({
+      upstream: 'Algolia',
+      status: 403,
+      reason: 'upstream_rate_limited',
+      retryAfter: '30',
+      retryable: true,
+    });
+    expect(text).toContain('retry after 30 seconds');
+    expect(text).toMatch(/several minutes.*blocked/i);
+  });
+
+  it('retries Algolia 408 4 times and surfaces upstream_unavailable with retryable: true', async () => {
+    vi.useFakeTimers();
+    const spy = stubAlgolia(408, 'timeout');
+
+    const pending = callSearch({ query: 'rust' });
+    await vi.advanceTimersByTimeAsync(120_000);
+    const result = await pending;
+    const error = wireError(result);
+    const text = contentText(result);
+
+    expect(spy).toHaveBeenCalledTimes(4);
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.message).toBe('Algolia returned HTTP 408.');
+    expect(error.data).toMatchObject({
+      upstream: 'Algolia',
+      status: 408,
+      reason: 'upstream_unavailable',
+      retryable: true,
+    });
+    expect(text).toContain('Algolia returned HTTP 408.');
+    expect(text).toContain('upstream_unavailable');
+  });
+
+  it('documents Algolia 403 and HTTP 408 in errors[] when text', () => {
+    expect(searchHn.errors?.find((e) => e.reason === 'upstream_rejected')?.when).toBe(
+      'Algolia answered with a 4xx status other than 403, 408, or 429 — it rejected the request as built.',
+    );
+    expect(searchHn.errors?.find((e) => e.reason === 'upstream_rate_limited')?.when).toContain(
+      '403',
+    );
+    expect(searchHn.errors?.find((e) => e.reason === 'upstream_unavailable')?.when).toBe(
+      'Algolia answered with HTTP 408 or a 5xx status.',
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #94 — childCount on comment hits, omitted on every other hit type
+// ---------------------------------------------------------------------------
+
+describe('hn_search_content — comment childCount (#94)', () => {
+  it.each(['full', 'compact'] as const)(
+    'returns childCount on comment hits (children array, 1 reply, absent, null, empty, authorless) under view "%s"',
+    async (view) => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({
+          hits: [
+            {
+              objectID: '50476004',
+              _tags: ['comment', 'author_pierrec', 'story_50470488'],
+              author: 'pierrec',
+              children: [50476107],
+              comment_text: 'Single indexed reply.',
+              created_at: '2026-11-12T23:37:54Z',
+              parent_id: 50475661,
+              story_id: 50470488,
+              story_title: 'Show HN: Zigzag',
+              updated_at: '2026-11-13T05:27:03Z',
+            },
+            {
+              objectID: '50475661',
+              _tags: ['comment', 'author_wildpeaks', 'story_50470488'],
+              author: 'wildpeaks',
+              children: [50475887, 50476004],
+              comment_text: 'Two indexed replies.',
+              created_at: '2026-11-12T23:02:04Z',
+              parent_id: 50470488,
+              story_id: 50470488,
+              story_title: 'Show HN: Zigzag',
+              updated_at: '2026-11-13T08:21:47Z',
+            },
+            {
+              objectID: '50475887',
+              _tags: ['comment', 'author_simpsoka', 'story_50470488'],
+              author: 'simpsoka',
+              comment_text: 'Leaf comment without children key.',
+              created_at: '2026-11-12T23:25:54Z',
+              parent_id: 50475661,
+              story_id: 50470488,
+              story_title: 'Show HN: Zigzag',
+            },
+            {
+              objectID: '50475888',
+              _tags: ['comment', 'author_a', 'story_50470488'],
+              author: 'a',
+              children: null,
+              comment_text: 'Comment with null children.',
+              created_at: '2026-11-12T23:26:00Z',
+              parent_id: 50475661,
+              story_id: 50470488,
+              story_title: 'Show HN: Zigzag',
+            },
+            {
+              objectID: '50475889',
+              _tags: ['comment', 'author_b', 'story_50470488'],
+              author: 'b',
+              children: [],
+              comment_text: 'Comment with empty children.',
+              created_at: '2026-11-12T23:27:00Z',
+              parent_id: 50475661,
+              story_id: 50470488,
+              story_title: 'Show HN: Zigzag',
+            },
+            {
+              objectID: '48676236',
+              _tags: ['comment', 'author_None', 'story_48631366'],
+              created_at: '2026-06-25T16:59:05Z',
+              parent_id: 48668727,
+              story_id: 48631366,
+              story_title: "Dostoyevsky isn't difficult",
+              updated_at: '2026-06-25T17:00:52Z',
+            },
+          ],
+          nbHits: 6,
+          nbPages: 1,
+        }),
+      );
+
+      const result = await callSearch({ tags: 'comment', parentId: 50475661, view });
+      const hits = structured(result).hits as Array<Record<string, unknown>>;
+      const text = contentText(result);
+
+      expect(hits.map((h) => [h.id, h.childCount])).toStrictEqual([
+        [50476004, 1],
+        [50475661, 2],
+        [50475887, 0],
+        [50475888, 0],
+        [50475889, 0],
+        [48676236, 0],
+      ]);
+      expect(text).toContain(
+        'id:50476004 | type:comment | parent:50475661 | pierrec | 1 replies | 2026-11-12T23:37:54Z | indexed:2026-11-13T05:27:03Z',
+      );
+      expect(text).toContain(
+        'id:50475661 | type:comment | parent:50470488 | wildpeaks | 2 replies | 2026-11-12T23:02:04Z | indexed:2026-11-13T08:21:47Z',
+      );
+      expect(text).toContain(
+        'id:50475887 | type:comment | parent:50475661 | simpsoka | 0 replies | 2026-11-12T23:25:54Z',
+      );
+      expect(text).toContain(
+        'id:48676236 | type:comment | parent:48668727 | unknown | 0 replies | 2026-06-25T16:59:05Z | indexed:2026-06-25T17:00:52Z',
+      );
+    },
+  );
+
+  it('omits childCount and replies from story, poll, job, pollopt, and untyped hits even when Algolia sends children', async () => {
+    mockSearch.mockResolvedValue(
+      algoliaResponse({
+        hits: [
+          {
+            objectID: '16582136',
+            _tags: ['story', 'author_Cogito', 'story_16582136'],
+            author: 'Cogito',
+            children: [16582247, 16582329, 16582311],
+            title: 'Story with children array',
+            points: 500,
+            num_comments: 436,
+            created_at: '2018-03-14T00:00:00Z',
+          },
+          {
+            objectID: '3746692',
+            _tags: ['poll', 'author_GreekOphion'],
+            author: 'GreekOphion',
+            children: [3746863, 3746877],
+            title: 'Poll with children array',
+            points: 100,
+            num_comments: 570,
+            created_at: '2012-03-23T00:00:00Z',
+          },
+          {
+            objectID: '49524704',
+            _tags: ['job', 'author_R_R'],
+            author: 'R_R',
+            title: 'Job posting',
+            created_at: '2026-09-01T17:00:14Z',
+          },
+          {
+            objectID: '3746728',
+            _tags: ['pollopt', 'author_GreekOphion'],
+            author: 'GreekOphion',
+            points: 193,
+            created_at: '2012-03-23T19:19:37Z',
+          },
+          {
+            objectID: '99999',
+            author: 'legacy',
+            children: [100000],
+            comment_text: 'Untyped record with children',
+            story_id: 1,
+            story_title: 'Untyped Story',
+            created_at: '2020-01-01T00:00:00Z',
+          },
+        ],
+        nbHits: 5,
+        nbPages: 1,
+      }),
+    );
+
+    const result = await callSearch({ query: 'test' });
+    const hits = structured(result).hits as Array<Record<string, unknown>>;
+    const text = contentText(result);
+
+    for (const hit of hits) {
+      expect(hit).not.toHaveProperty('childCount');
+    }
+    expect(text).not.toContain('replies');
+  });
+
+  it('describes childCount on searchHit and includes it in the view compact field list', () => {
+    const output = z.toJSONSchema(searchHn.output) as unknown as {
+      properties: {
+        hits: { items: { properties: Record<string, { description?: string }> } };
+      };
+    };
+    const childCountDesc = output.properties.hits.items.properties.childCount?.description ?? '';
+    expect(childCountDesc).toMatch(/comment/i);
+    expect(childCountDesc).toMatch(/indexUpdatedAt/);
+    expect(childCountDesc).toMatch(/hn_get_thread/);
+
+    expect(inputProperty('view').description).toContain('childCount');
   });
 });

@@ -1816,3 +1816,54 @@ describe('getStories — inputAliases', () => {
     expect(Object.keys(schema.properties ?? {})).toEqual(['feed', 'count', 'offset']);
   });
 });
+
+// ---------------------------------------------------------------------------
+// #93 — HTTP 408 classification and error contract on hn_get_stories
+// ---------------------------------------------------------------------------
+
+describe('hn_get_stories — HTTP 408 classification (#93)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.mocked(getHnService).mockReturnValue(new HnService(2));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('groups an all-408 page as upstream_unavailable with retryable: true', async () => {
+    stubHnApi({
+      '/topstories.json': [101, 102],
+      '/item/101.json': httpStatus(408),
+      '/item/102.json': httpStatus(408),
+    });
+
+    const pending = runToolContract(getStories, { feed: 'top', count: 2 } as never, {
+      context: { errors: getStories.errors },
+    });
+    await vi.advanceTimersByTimeAsync(120_000);
+    const result = await pending;
+
+    expect(result.isError).toBe(true);
+    const error = (
+      result.structuredContent as { error: { code: number; data: Record<string, unknown> } }
+    ).error;
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.data).toMatchObject({
+      upstream: 'HN API',
+      status: 408,
+      reason: 'upstream_unavailable',
+      retryable: true,
+    });
+  });
+
+  it('documents HTTP 408 in errors[] when text', () => {
+    expect(getStories.errors?.find((e) => e.reason === 'upstream_rejected')?.when).toBe(
+      'The HN API answered with a 4xx status other than 408 or 429 — it rejected the request as built.',
+    );
+    expect(getStories.errors?.find((e) => e.reason === 'upstream_unavailable')?.when).toBe(
+      'The HN API answered with HTTP 408 or a 5xx status.',
+    );
+  });
+});

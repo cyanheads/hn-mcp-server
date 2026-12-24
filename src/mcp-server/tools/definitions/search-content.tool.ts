@@ -265,6 +265,8 @@ export interface SearchNoticeFacts {
   /** False when totalHits is an estimate; undefined when Algolia does not say. */
   totalHitsExact?: boolean | undefined;
   totalPages: number;
+  /** Whether the caller's query was classified as a URL alone. */
+  urlAlone?: boolean | undefined;
 }
 
 /**
@@ -325,7 +327,8 @@ function codeList(values: readonly string[], type: 'conjunction' | 'disjunction'
 
 /**
  * The query's own sentences, in the order its rewrites ran: the URL prefix
- * dropped, the URL's other spelling, the hyphens dropped, then what Algolia
+ * dropped, the URL-alone `#fragments` and tracking-parameters hint on an empty
+ * first page, the URL's other spelling, the hyphens dropped, then what Algolia
  * excluded from what was sent — the phrases and hosts, whose exclusion matches
  * nothing, before the words. Two hyphens with the same excerpt are named once.
  */
@@ -335,11 +338,11 @@ function querySentences(facts: SearchNoticeFacts, emptyFirstPage: boolean): stri
     sentences.push(
       `The leading ${codeSpan(facts.droppedPrefix)} was dropped from the query, so the URL matches submissions under either scheme, with or without www.`,
     );
-    if (emptyFirstPage) {
-      sentences.push(
-        'Submissions often omit #fragments and tracking parameters such as utm_source; search the URL without them.',
-      );
-    }
+  }
+  if (facts.urlAlone && emptyFirstPage) {
+    sentences.push(
+      'Submissions often omit #fragments and tracking parameters such as utm_source; search the URL without them.',
+    );
   }
   if (facts.otherSpelling != null) {
     sentences.push(
@@ -505,6 +508,12 @@ const searchHit = z
       .describe('Author username. Absent when the search record names no author.'),
     points: z.number().optional().describe('Score/upvotes.'),
     numComments: z.number().optional().describe('Comment count.'),
+    childCount: z
+      .number()
+      .optional()
+      .describe(
+        'Direct reply count on comment hits (type "comment"), dead and deleted ones included, as of the record\'s last indexing (indexUpdatedAt); 0 when the comment has no indexed replies. Call hn_get_thread with this id for current replies. Absent on stories, polls, jobs, poll options, and untyped hits.',
+      ),
     createdAt: z
       .string()
       .optional()
@@ -590,6 +599,7 @@ function projectHit(hit: AlgoliaHit, includeBody: boolean): SearchHit {
     ...(hit.author && { author: hit.author }),
     points: hit.points ?? undefined,
     numComments: hit.num_comments ?? undefined,
+    ...(type === 'comment' && { childCount: hit.children?.length ?? 0 }),
     ...(hit.created_at && { createdAt: hit.created_at }),
     ...(hit.updated_at && { indexUpdatedAt: hit.updated_at }),
     storyTitle: hit.story_title != null ? decodeHtmlEntities(hit.story_title) : undefined,
@@ -607,7 +617,7 @@ const searchOutput = z.object({
     .string()
     .optional()
     .describe(
-      'The query exactly as searched, after the rewrites the query input describes: a URL alone without its leading scheme and www., paired typographic double quotes outside a URL and outside a straight-quoted phrase as ", and each - glued to punctuation dropped. Absent for a filter-only search.',
+      'The query exactly as searched, after the rewrites the query input describes: a URL alone without its leading scheme and www., paired typographic double quotes outside a URL that neither sit inside nor enclose a straight-quoted phrase as ", and each - glued to punctuation dropped. Absent for a filter-only search.',
     ),
 });
 
@@ -649,9 +659,9 @@ function renderAuthor(h: SearchHit): string {
 /**
  * A hit's meta line: id, type, and the item a comment replies to, in the order
  * `hn_get_thread` opens its meta line with, then author, score, comment count,
- * creation time, and `indexed:` with the time the search index last wrote the
- * record. Each field renders when present, whatever the hit's type; the author
- * always does, as `unknown` when there is none.
+ * reply count (comment hits), creation time, and `indexed:` with the time the
+ * search index last wrote the record. Each field renders when present, whatever
+ * the hit's type; the author always does, as `unknown` when there is none.
  */
 function metaLine(h: SearchHit): string {
   return [
@@ -661,6 +671,7 @@ function metaLine(h: SearchHit): string {
     renderAuthor(h),
     h.points != null ? `${h.points} pts` : null,
     h.numComments != null ? `${h.numComments} comments` : null,
+    h.childCount != null ? `${h.childCount} replies` : null,
     h.createdAt,
     h.indexUpdatedAt ? `indexed:${h.indexUpdatedAt}` : null,
   ]
@@ -787,14 +798,14 @@ export const searchHn = tool('hn_search_content', {
     {
       reason: 'upstream_rejected',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'Algolia answered with a 4xx status other than 429 — it rejected the request as built.',
+      when: 'Algolia answered with a 4xx status other than 403, 408, or 429 — it rejected the request as built.',
       recovery: 'Check the input values against this schema; the same input fails identically.',
       thrownBy: 'service',
     },
     {
       reason: 'upstream_rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: 'Algolia answered with HTTP 429.',
+      when: 'Algolia answered with HTTP 429 or HTTP 403 (Algolia uses 403 for burst rate limits).',
       recovery:
         'Wait the interval in retryAfter when the error carries one, otherwise several seconds, then retry and call this tool less often.',
       retryable: true,
@@ -803,7 +814,7 @@ export const searchHn = tool('hn_search_content', {
     {
       reason: 'upstream_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Algolia answered with a 5xx status.',
+      when: 'Algolia answered with HTTP 408 or a 5xx status.',
       recovery: 'Retry after a short delay; no input change helps while the upstream is down.',
       retryable: true,
       thrownBy: 'service',
@@ -835,7 +846,7 @@ export const searchHn = tool('hn_search_content', {
       )
       .optional()
       .describe(
-        `Search terms. Supports simple keywords — Algolia handles stemming and relevance, and a hit must contain every term. Matching is typo-tolerant and the last term also matches as a prefix (zig matches Zigbee); wrap a term in double quotes to match it exactly ("zig"), or put - before one to exclude it ("zig" -devlog); a - before a phrase or host (-"release notes", -ziglang.org) makes the search match nothing, so put - before each of its words instead (-release -notes). Typographic double quotes that pair up (“zig”, „zig“, «zig», ＂zig＂) are sent as ", the only quote Algolia reads, unless they sit inside a phrase in straight quotes ("27” monitor" stays as typed), and a - glued to punctuation (v=-abc, /-10x, zig,-devlog) is dropped, since Algolia can read it as excluding the word after it; notice names each hyphen dropped, and every word or phrase Algolia reports it excluded. Trimmed before searching; blank or whitespace-only input is rejected, and a query with no searchable term, such as !!! or a lone &, is rejected rather than run as a filter-only search. At most ${QUERY_MAX_BYTES} bytes of UTF-8 once rewritten; a longer query is rejected before searching. To find discussions of a page, pass its URL alone: a query with no spaces that starts with http://, https://, or www. is searched without that prefix, so submissions under either scheme, with or without www., all match. A URL alone, which includes a bare host and path such as en.wikipedia.org/wiki/Zig, keeps its quote marks as typed; when its path holds non-ASCII characters or parentheses, notice gives the same URL spelled the other way to search too, since Algolia matches the two spellings separately — its escapes of them decoded, or else its non-ASCII characters percent-encoded, and its parentheses only when it holds no non-ASCII character — unless that spelling would be too long to search. Omit for a filter-only search, which needs at least one of ${FILTER_LIST}.`,
+        `Search terms. Supports simple keywords — Algolia handles stemming and relevance, and a hit must contain every term. Matching is typo-tolerant and the last term also matches as a prefix (zig matches Zigbee); wrap a term in double quotes to match it exactly ("zig"), or put - before one to exclude it ("zig" -devlog); a - before a phrase or host (-"release notes", -ziglang.org) makes the search match nothing, so put - before each of its words instead (-release -notes). Typographic double quotes that pair up (“zig”, „zig“, «zig», ＂zig＂) are sent as ", the only quote Algolia reads, unless they sit inside or enclose a phrase in straight quotes ("27” monitor" and “rust "async" runtime” stay as typed), and a - glued to punctuation (v=-abc, /-10x, zig,-devlog) is dropped, since Algolia can read it as excluding the word after it; notice names each hyphen dropped, and every word or phrase Algolia reports it excluded. Trimmed before searching; blank or whitespace-only input is rejected, and a query with no searchable term, such as !!! or a lone &, is rejected rather than run as a filter-only search. At most ${QUERY_MAX_BYTES} bytes of UTF-8 once rewritten; a longer query is rejected before searching. To find discussions of a page, pass its URL alone: a query with no spaces that starts with http://, https://, or www. (with characters after it) is searched without that prefix, so submissions under either scheme, with or without www., all match. A URL alone, which includes a bare host and path such as en.wikipedia.org/wiki/Zig, runs with typo tolerance and prefix matching off so near-miss digits or longer words do not match — it still matches by its tokenized words rather than as a phrase, so another page containing all of those words can appear — and keeps its quote marks as typed; when its path holds non-ASCII characters or parentheses, notice gives the same URL spelled the other way to search too, since Algolia matches the two spellings separately — its escapes of them decoded, or else its non-ASCII characters percent-encoded, and its parentheses only when it holds no non-ASCII character — unless that spelling would be too long to search. Omit for a filter-only search, which needs at least one of ${FILTER_LIST}.`,
       ),
     searchIn: z
       .array(z.enum(SEARCH_IN_FIELDS))
@@ -924,7 +935,7 @@ export const searchHn = tool('hn_search_content', {
       .enum(['full', 'compact'])
       .default('full')
       .describe(
-        'How much of each hit to return. "full" includes every field. "compact" omits the two body-text fields — `text` and `highlights.text` — which together can repeat a long comment twice per hit; everything else (id, type, title, url, domain, author, points, numComments, createdAt, indexUpdatedAt, storyTitle, storyId, parentId, storyUrl, title highlight, matchedWords) is unchanged. Use "compact" to scan many results, then pass a hit id to hn_get_thread to read the body you skipped.',
+        'How much of each hit to return. "full" includes every field. "compact" omits the two body-text fields — `text` and `highlights.text` — which together can repeat a long comment twice per hit; everything else (id, type, title, url, domain, author, points, numComments, childCount, createdAt, indexUpdatedAt, storyTitle, storyId, parentId, storyUrl, title highlight, matchedWords) is unchanged. Use "compact" to scan many results, then pass a hit id to hn_get_thread to read the body you skipped.',
       ),
   }),
   inputAliases: {
@@ -1087,6 +1098,7 @@ export const searchHn = tool('hn_search_content', {
       ...input,
       count,
       ...(prepared && { query: prepared.query }),
+      ...(prepared?.urlAlone && { urlAlone: true }),
       ...(searchIn && { searchIn }),
       ...(restrictSearchableAttributes && { restrictSearchableAttributes }),
     };
@@ -1162,6 +1174,7 @@ export const searchHn = tool('hn_search_content', {
       excludedTerms:
         prepared && result.parsedQuery != null ? excludedTerms(result.parsedQuery) : undefined,
       otherSpelling: prepared?.otherSpelling,
+      urlAlone: prepared?.urlAlone,
       shown,
       page,
       totalHits,

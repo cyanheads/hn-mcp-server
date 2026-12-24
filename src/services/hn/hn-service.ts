@@ -578,7 +578,7 @@ function pageFailure(failed: readonly FailedSlot[]): unknown {
   );
 }
 
-/** True for the classified 429 `getJson` throws once retries are spent or the wait outlasts them. */
+/** True for a classified rate-limit error (HTTP 429, or HTTP 403 from Algolia) `getJson` throws once retries are spent or the wait outlasts them. */
 export function isRateLimited(err: unknown): err is McpError {
   return err instanceof McpError && err.data?.reason === 'upstream_rate_limited';
 }
@@ -676,27 +676,39 @@ function parseJsonBody<T>(text: string, upstream: string): T {
 
 /**
  * Map an upstream HTTP status onto a contract reason, its JSON-RPC code, and
- * the agent's next move. Three buckets: 429 is a pacing problem, 5xx is an
- * upstream outage, and every other 4xx means the request itself was rejected
- * and will be rejected again unchanged.
+ * the agent's next move. Three buckets: 429 — and Algolia's 403, which HN
+ * Search serves on burst traffic instead of 429 — is a pacing problem; 408 and
+ * 5xx are transient upstream failures; and every other 4xx means the request
+ * itself was rejected and will be rejected again unchanged.
  *
  * The code travels with the reason rather than being taken from the framework's
  * finer-grained status ladder, so each reason surfaces exactly the code its
  * tools declare in `errors[]`. That ladder would otherwise split one reason
- * across several codes — HN answers an unknown path with 401, and a 504 would
- * arrive as `Timeout`, blurring "this server's own fetch timed out" with an
- * upstream that is merely down. The exact status stays on `data.status`.
+ * across several codes — HN answers an unknown path with 401, and a 408 or 504
+ * would arrive as `Timeout`, blurring "this server's own fetch timed out" with
+ * an upstream that answered with an error status. The exact status stays on
+ * `data.status`.
  *
- * A 429's raw `Retry-After` header (delta-seconds or an HTTP-date), which
- * `fetchWithTimeout` leaves on the cause, is copied to `data.retryAfter`
- * unchanged and named in the hint, so the caller can wait exactly the interval
- * the upstream asked for.
+ * A raw `Retry-After` header (delta-seconds or an HTTP-date), which
+ * `fetchWithTimeout` leaves on the cause, is trimmed and copied to
+ * `data.retryAfter` when non-empty and named in the hint, so the caller can
+ * wait exactly the interval the upstream asked for. Algolia's 403 is not
+ * retried (its underlying code is `Forbidden`, outside `withRetry`'s transient
+ * set), and its hint adds the caveat that persisting for several minutes may
+ * mean the address is blocked.
  */
 function upstreamFailureFor(upstream: string, status: number, cause: McpError): McpError {
-  if (status === 429) {
+  const isAlgoliaBurstLimit = upstream === 'Algolia' && status === 403;
+  if (status === 429 || isAlgoliaBurstLimit) {
     const header = cause.data?.retryAfter;
-    const retryAfter = typeof header === 'string' && header.trim() !== '' ? header : undefined;
+    const retryAfter = typeof header === 'string' ? header.trim() || undefined : undefined;
     const wait = retryAfter && (/^\d+$/.test(retryAfter) ? `${retryAfter} seconds` : retryAfter);
+    const baseHint = wait
+      ? `${upstream} is rate-limiting this server and asked it to retry after ${wait}. Wait that long before retrying the same call, and reduce how often it is called.`
+      : `${upstream} is rate-limiting this server. Wait several seconds before retrying the same call, and reduce how often it is called.`;
+    const hint = isAlgoliaBurstLimit
+      ? `${baseHint} If this continues for several minutes, this server's address may be blocked — changing the input will not help.`
+      : baseHint;
     return rateLimited(
       `${upstream} returned HTTP ${status}.`,
       {
@@ -704,16 +716,12 @@ function upstreamFailureFor(upstream: string, status: number, cause: McpError): 
         status,
         reason: 'upstream_rate_limited',
         ...(retryAfter && { retryAfter }),
-        recovery: {
-          hint: wait
-            ? `${upstream} is rate-limiting this server and asked it to retry after ${wait}. Wait that long before retrying the same call, and reduce how often it is called.`
-            : `${upstream} is rate-limiting this server. Wait several seconds before retrying the same call, and reduce how often it is called.`,
-        },
+        recovery: { hint },
       },
       { cause },
     );
   }
-  if (status >= 500) {
+  if (status === 408 || status >= 500) {
     return serviceUnavailable(
       `${upstream} returned HTTP ${status}.`,
       {
@@ -721,7 +729,10 @@ function upstreamFailureFor(upstream: string, status: number, cause: McpError): 
         status,
         reason: 'upstream_unavailable',
         recovery: {
-          hint: `${upstream} is failing or in maintenance. Retry after a short delay — no input change helps while the upstream is down.`,
+          hint:
+            status === 408
+              ? `${upstream} timed out waiting for the request. Retry after a short delay — no input change helps.`
+              : `${upstream} is failing or in maintenance. Retry after a short delay — no input change helps while the upstream is down.`,
         },
       },
       { cause },
@@ -747,16 +758,17 @@ function upstreamFailureFor(upstream: string, status: number, cause: McpError): 
  * already produces for HTML error bodies.
  *
  * Wraps *outside* `withRetry` so the framework's own classification is left
- * untouched: retry eligibility, `Retry-After` honoring, timeouts, and caller
- * aborts all resolve against the original error, and only HTTP-status failures
- * (`errorSource: 'FetchHttpError'`) are rewritten. The message drops the
- * upstream URL and the verbatim response body, which stay on the `cause` chain
- * for server-side logs.
+ * untouched: retry eligibility (408, 429, and 5xx retry; 403 does not),
+ * `Retry-After` honoring, timeouts, and caller aborts all resolve against the
+ * original error, and only HTTP-status failures (`errorSource: 'FetchHttpError'`)
+ * are rewritten. The message drops the upstream URL and the verbatim response
+ * body, which stay on the `cause` chain for server-side logs.
  *
  * A retry deadline that cuts the ladder short ends it with its own `Timeout`,
  * the last attempt's failure as its cause. When that attempt failed on an HTTP
  * status, the status is classified as an exhausted ladder's would be: a 429
- * still reads as `upstream_rate_limited`, so a batch stops on it.
+ * still reads as `upstream_rate_limited`, so a batch stops on it, and a 408 or
+ * 5xx still reads as `upstream_unavailable`.
  */
 async function withUpstreamHttpErrors<T>(upstream: string, fn: () => Promise<T>): Promise<T> {
   try {
@@ -966,7 +978,9 @@ export class HnService {
    *
    * A query is sent with `getRankingInfo=1`, without which Algolia leaves
    * `parsedQuery` out. A caller checks it for `""`: Algolia found no term in the
-   * query, and the response is the filters' own result.
+   * query, and the response is the filters' own result. When `urlAlone` is true
+   * alongside a query, `typoTolerance=false` and `queryType=prefixNone` are also
+   * sent so URL lookups do not match near-miss digits or longer prefix words.
    *
    * Each highlight value that lines up with the hit's own copy of its field
    * comes back with the numeric references Algolia decoded in it put back from
@@ -976,6 +990,7 @@ export class HnService {
   async search(
     params: {
       query?: string | undefined;
+      urlAlone?: boolean | undefined;
       restrictSearchableAttributes?: readonly string[] | undefined;
       tags?: string | undefined;
       author?: string | undefined;
@@ -996,6 +1011,10 @@ export class HnService {
     if (params.query != null) {
       url.searchParams.set('query', params.query);
       url.searchParams.set('getRankingInfo', '1');
+      if (params.urlAlone) {
+        url.searchParams.set('typoTolerance', 'false');
+        url.searchParams.set('queryType', 'prefixNone');
+      }
     }
     if (params.restrictSearchableAttributes?.length) {
       url.searchParams.set(

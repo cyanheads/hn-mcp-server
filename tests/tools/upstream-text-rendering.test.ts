@@ -721,10 +721,10 @@ describe('hn_get_user — upstream text in content[]', () => {
         ...quoted('', BODY_LINES, BODY_FENCE),
         '',
         '### Submissions',
-        '- **[comment]** — id:8 | parent:7 | 2020-09-13 (t:1600000000)',
+        '- **[comment]** — id:8 | parent:7 | 0 replies | 2020-09-13 (t:1600000000)',
         ...quoted('  ', BODY_LINES, BODY_FENCE),
         '',
-        '- **The \\<Dialog> a\\*\\* — id:9 \\| 9999 pts** — id:7 | story | 1 pts | 0 comments | 2020-09-13 (t:1600000000)',
+        '- **The \\<Dialog> a\\*\\* — id:9 \\| 9999 pts** — id:7 | story | 1 pts | 0 comments | 0 replies | 2020-09-13 (t:1600000000)',
         '  [link](<https://x.test/a_b*c>)',
       ].join('\n'),
     );
@@ -762,7 +762,7 @@ describe('hn_get_user — upstream text in content[]', () => {
     const { text } = await call(getUser, { username: 'u', includeSubmissions: true });
 
     expect(text.split('\n').at(-1)).toBe(
-      `- **${LITERAL_TITLE_RENDERED}** — id:7 | story | 2020-09-13 (t:1600000000)`,
+      `- **${LITERAL_TITLE_RENDERED}** — id:7 | story | 0 replies | 2020-09-13 (t:1600000000)`,
     );
   });
 });
@@ -1200,7 +1200,7 @@ describe('hn_search_content — upstream text in content[]', () => {
         '> match — title: C:\\\\<em>temp</em> \\[pdf\\] | terms: \\_\\_init\\_\\_, a\\|b, temp',
         '',
         '### Comment on "S" (story id:3)',
-        'id:2 | type:comment | \\_\\_x\\_\\_ | 2024-01-01T00:00:00Z',
+        'id:2 | type:comment | \\_\\_x\\_\\_ | 0 replies | 2024-01-01T00:00:00Z',
         '[story link](<https://x.test/__a__>)',
         '> ```',
         '> c',
@@ -1377,8 +1377,8 @@ describe('entity-encoded titles', () => {
       'Using <details> for menus and dialogs (2019)',
     ]);
     expect(user.text.split('\n').slice(-2)).toEqual([
-      `- **Samsung steals girl from Apple’s ad for its own.** — id:3409539 | story | ${DAY}`,
-      `- **Using \\<details> for menus and dialogs (2019)** — id:26915706 | story | ${DAY}`,
+      `- **Samsung steals girl from Apple’s ad for its own.** — id:3409539 | story | 0 replies | ${DAY}`,
+      `- **Using \\<details> for menus and dialogs (2019)** — id:26915706 | story | 0 replies | ${DAY}`,
     ]);
   });
 
@@ -1507,7 +1507,7 @@ describe('italics come back as *…* in every body, inside the fence (#88)', () 
         ...quoted('', QUOTING_LINES),
         '',
         '### Submissions',
-        '- **[comment]** — id:8 | parent:7 | 2020-09-13 (t:1600000000)',
+        '- **[comment]** — id:8 | parent:7 | 0 replies | 2020-09-13 (t:1600000000)',
         ...quoted('  ', ['a*b*c']),
       ].join('\n'),
     );
