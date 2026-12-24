@@ -45,6 +45,12 @@ export interface PreparedQuery {
   otherSpelling?: string;
   /** The string Algolia receives. */
   query: string;
+  /**
+   * Whether the caller's query is a URL alone: no whitespace, and either a
+   * dropped `http://`, `https://`, or `www.` prefix (with characters after it)
+   * or a dotted host followed by `/`.
+   */
+  urlAlone: boolean;
 }
 
 /** A URL's scheme and `www.`, or a bare leading `www.`. Anchored, so it reads a fixed-length prefix at most. */
@@ -52,6 +58,13 @@ const URL_PREFIX = /^(?:https?:\/\/(?:www\.)?|www\.)/i;
 
 /** The characters of a host: letters, marks, numbers, hyphens, and the dots between its labels. */
 const HOST_CHARS = /^[\p{L}\p{M}\p{N}.-]+$/u;
+
+/** A DNS top-level label carries at least one letter (rejecting version strings like `v1.2/foo`). */
+const HAS_LETTER = /\p{L}/u;
+
+/** A dotted-quad IPv4 host (`1.2.3.4`), accepted beside DNS names without a letter TLD. */
+const IPV4_HOST =
+  /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 
 /** Percent-escapes the other spelling decodes: parentheses, and runs of bytes from 0x80 up, which spell non-ASCII characters in UTF-8. */
 const ENCODED_TARGETS = /%2[89]|(?:%[89a-f][0-9a-f])+/gi;
@@ -85,12 +98,13 @@ const utf8Decoder = new TextDecoder('utf-8', { ignoreBOM: true });
 /**
  * Turn the caller's `query` into the string Algolia receives, in this order:
  * classify it as a URL alone (no whitespace, and starting with `http://`,
- * `https://`, or `www.` in any case, or with a dotted host followed by `/`);
- * drop a URL alone's scheme and `www.`, unless nothing would be left; build the
- * URL alone's other spelling from that, kept only when searching it would pass
- * the byte limit; outside a URL alone, send paired double quotation marks as
- * `"`; in any query, drop each hyphen that follows punctuation and precedes a
- * letter, mark, or number; then measure the bytes. Never throws.
+ * `https://`, or `www.` in any case with characters after it, or with a dotted
+ * host followed by `/`); drop a URL alone's scheme and `www.`; build the URL
+ * alone's other spelling from that, kept only when searching it would pass the
+ * byte limit; outside a URL alone, send paired double quotation marks as `"`
+ * unless they sit inside or cross a straight-quoted pair; in any query, drop
+ * each hyphen that follows punctuation and precedes a letter, mark, or number;
+ * then measure the bytes. Never throws.
  */
 export function prepareQuery(typed: string): PreparedQuery {
   const rewritten = rewrite(typed);
@@ -102,6 +116,7 @@ export function prepareQuery(typed: string): PreparedQuery {
   return {
     query: rewritten.query,
     bytes: byteLength(rewritten.query),
+    urlAlone: rewritten.urlAlone,
     ...(rewritten.droppedPrefix != null && { droppedPrefix: rewritten.droppedPrefix }),
     ...(otherSpelling != null && { otherSpelling }),
     mappedQuotePairs: rewritten.mappedQuotePairs,
@@ -141,9 +156,10 @@ export function excludedTerms(parsedQuery: string): string[] {
  * spelling goes through it too, to measure what searching it would send.
  */
 function rewrite(typed: string) {
-  const urlAlone = !/\s/.test(typed) && (URL_PREFIX.test(typed) || startsWithDottedHost(typed));
-  const prefix = urlAlone ? URL_PREFIX.exec(typed)?.[0] : undefined;
+  const noWhitespace = !/\s/.test(typed);
+  const prefix = noWhitespace ? URL_PREFIX.exec(typed)?.[0] : undefined;
   const droppedPrefix = prefix != null && prefix.length < typed.length ? prefix : undefined;
+  const urlAlone = droppedPrefix != null || (noWhitespace && startsWithDottedHost(typed));
   const offset = droppedPrefix?.length ?? 0;
   const unprefixed = typed.slice(offset);
   const quoted = urlAlone ? { pairs: 0, text: unprefixed } : mapQuotePairs(unprefixed);
@@ -167,18 +183,27 @@ function byteLength(text: string): number {
   return utf8Encoder.encode(text).byteLength;
 }
 
-/** Whether `query` starts with two or more dot-separated host labels followed by `/`. */
+/**
+ * Whether `query` starts with two or more dot-separated host labels followed by
+ * `/`: a DNS name whose final label contains a letter (excluding version or
+ * ratio tokens such as `v1.2/foo` and `2024.1/release`), or a dotted-quad IPv4
+ * address (`1.2.3.4/x`).
+ */
 function startsWithDottedHost(query: string): boolean {
   const slash = query.indexOf('/');
   if (slash === -1) return false;
   const host = query.slice(0, slash);
-  return (
-    HOST_CHARS.test(host) &&
-    host.includes('.') &&
-    !host.startsWith('.') &&
-    !host.endsWith('.') &&
-    !host.includes('..')
-  );
+  if (
+    !HOST_CHARS.test(host) ||
+    !host.includes('.') ||
+    host.startsWith('.') ||
+    host.endsWith('.') ||
+    host.includes('..')
+  ) {
+    return false;
+  }
+  const tld = host.slice(host.lastIndexOf('.') + 1);
+  return HAS_LETTER.test(tld) || IPV4_HOST.test(host);
 }
 
 /**
@@ -243,34 +268,42 @@ function decodeUtf8(escapes: string): string | undefined {
  * the first closer after it. An opener with no closer after it, and a closer
  * with no opener before it, stay as typed, as the inch marks in
  * `27” monitor vs 32” monitor` do. When the straight quotes pair up, each
- * straight pair is already a phrase Algolia reads and is skipped whole, so a
- * typographic mark inside one stays as typed: `"27” monitor"` keeps its inch
- * mark and its phrase.
+ * straight pair is already a phrase Algolia reads and is skipped whole, so both
+ * a typographic mark inside one (`"27” monitor"`) and a typographic pair that
+ * crosses one (`“rust "async" runtime”`) stay as typed. A crossed pair stays
+ * open until its closer so closer-as-opener marks (`«»`, `„“`, `＂＂`) close the
+ * skipped pair cleanly and later clean pairs still map.
  */
 function mapQuotePairs(text: string): { pairs: number; text: string } {
   const straightPairs = straightPairEnds(text);
   const parts: string[] = [];
   let copied = 0;
   let open = -1;
+  let crossedStraight = false;
   let pairs = 0;
   for (let i = 0; i < text.length; i++) {
     const straightEnd = straightPairs.get(i);
     if (straightEnd !== undefined) {
+      if (open !== -1) crossedStraight = true;
       i = straightEnd;
       continue;
     }
     const char = text.charAt(i);
     if (open === -1) {
-      if (QUOTE_OPENERS.has(char)) open = i;
+      if (QUOTE_OPENERS.has(char)) {
+        open = i;
+        crossedStraight = false;
+      }
       continue;
     }
     if (!QUOTE_CLOSERS.has(char)) continue;
-    if (text.charAt(open) !== '"' || char !== '"') {
+    if (!crossedStraight && (text.charAt(open) !== '"' || char !== '"')) {
       parts.push(text.slice(copied, open), '"', text.slice(open + 1, i), '"');
       copied = i + 1;
       pairs++;
     }
     open = -1;
+    crossedStraight = false;
   }
   if (pairs === 0) return { pairs, text };
   parts.push(text.slice(copied));

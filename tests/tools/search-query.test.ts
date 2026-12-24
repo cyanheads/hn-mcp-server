@@ -80,6 +80,7 @@ describe('URL-alone classification', () => {
   ])('treats %j as a URL alone and keeps its quotes', (typed, sent) => {
     const prepared = prepareQuery(typed);
     expect(prepared.query).toBe(sent);
+    expect(prepared.urlAlone).toBe(true);
     expect(prepared.mappedQuotePairs).toBe(0);
   });
 
@@ -97,7 +98,64 @@ describe('URL-alone classification', () => {
   ])('treats %j as not a URL alone and maps its quotes', (typed, sent) => {
     const prepared = prepareQuery(typed);
     expect(prepared.query).toBe(sent);
+    expect(prepared.urlAlone).toBe(false);
     expect(prepared.mappedQuotePairs).toBe(1);
+  });
+
+  it.each([
+    'https://zeux.io',
+    'http://zeux.io',
+    'www.zeux.io',
+    'HTTPS://WWW.PaulGraham.com/greatwork.html',
+    'HTTP://EXAMPLE.COM/path',
+    'WWW.EXAMPLE.COM/path',
+    'paulgraham.com/greatwork.html',
+    'paulgraham.com/greatwork.html#notes',
+    'arxiv.org/abs/2303.08774',
+    'en.wikipedia.org/wiki/Zig',
+    'example.com/',
+    'openai.com/o1',
+    'https://www.youtube.com/watch?v=-TLCGUpoD6c',
+    '127.0.0.1/status',
+    '192.168.1.1/admin',
+    'foo.xn--p1ai/bar',
+    'en.wikipedia.org/wiki/M%C3%BCnchhausen_trilemma#Notes',
+  ])('classifies %j as urlAlone: true', (typed) => {
+    expect(prepareQuery(typed).urlAlone).toBe(true);
+  });
+
+  it.each([
+    'https://',
+    'http://',
+    'www.',
+    'https://www.',
+    'HTTPS://',
+    'HTTP://',
+    'WWW.',
+    'HTTPS://WWW.',
+    'HTTP://WWW.',
+    'zeux.io',
+    'paulgraham.com',
+    '"https://arxiv.org/abs/2303.08774"',
+    '"paulgraham.com/greatwork.html"',
+    '“https://arxiv.org/abs/2303.08774”',
+    'https://arxiv.org/abs/2303.08774 notes',
+    'paulgraham.com/greatwork.html essay',
+    'see https://example.com',
+    'rust',
+    'HTTP/2',
+    'ftp://example.com/file',
+    'localhost/foo',
+    'example.com?q=1',
+    'v1.2/foo',
+    '2024.1/release',
+    '1.2/3',
+    '1.2.3/changelog',
+    'python3.12/asyncio',
+    'v1.2.3.4/release',
+    '2026.12.23.999/log',
+  ])('classifies %j as urlAlone: false', (typed) => {
+    expect(prepareQuery(typed).urlAlone).toBe(false);
   });
 });
 
@@ -338,20 +396,46 @@ describe('quote pairing', () => {
 
   /**
    * When the straight quotes pair up, each straight pair is already a phrase
-   * Algolia reads, so a typographic mark inside it stays as typed. An odd count
-   * leaves one straight quote unpaired, and pairing runs as above.
+   * Algolia reads, so both a typographic mark inside one and a typographic pair
+   * that crosses one stay as typed; clean pairs beside or after a skipped pair
+   * still map. An odd count leaves one straight quote unpaired, and pairing
+   * runs as above.
    */
   it.each([
     ['"27” monitor"', '"27” monitor"', 0],
     ['"15” MacBook Air Teardown"', '"15” MacBook Air Teardown"', 0],
     ['"Rust has a static “garbage collector”"', '"Rust has a static “garbage collector”"', 0],
     ['"“Rust is safe” is not"', '"“Rust is safe” is not"', 0],
+    ['"say “hi”"', '"say “hi”"', 0],
     ['"zig” and “rust"', '"zig” and “rust"', 0],
     ['"a «b» c" “d”', '"a «b» c" "d"', 1],
-    ['“a "b" c”', '"a "b" c"', 1],
     ['"zig” "rust"', '"zig" "rust"', 1],
+    ['“a "b”', '"a "b”', 1],
   ])(
     'keeps the marks inside a straight pair: sends %j as %j, mapping %i pairs',
+    (typed, sent, pairs) => {
+      expect(prepareQuery(typed)).toMatchObject({ query: sent, mappedQuotePairs: pairs });
+    },
+  );
+
+  it.each([
+    ['“rust "async" runtime”', '“rust "async" runtime”', 0],
+    ['“a "b" c”', '“a "b" c”', 0],
+    ['“a "b" "c" d”', '“a "b" "c" d”', 0],
+    ['“a "b" c” “d”', '“a "b" c” "d"', 1],
+    ['“a "b" c”“d”', '“a "b" c”"d"', 1],
+    ['«a "b" c» «d»', '«a "b" c» "d"', 1],
+    ['«a "b" c»«d»', '«a "b" c»"d"', 1],
+    ['»a "b" c« »d«', '»a "b" c« "d"', 1],
+    ['„a "b" c“ “d”', '„a "b" c“ "d"', 1],
+    ['＂a "b" c＂ ＂d＂', '＂a "b" c＂ "d"', 1],
+    ['＂a "b" c＂＂d＂', '＂a "b" c＂"d"', 1],
+    ['“a” "b" “c”', '"a" "b" "c"', 2],
+    ['“a” “b "c" d” “e”', '"a" “b "c" d” "e"', 2],
+    ['“a "b" "c" d” “e”', '“a "b" "c" d” "e"', 1],
+    ['“a "b" c', '“a "b" c', 0],
+  ])(
+    'leaves a typographic pair crossing straight quotes as typed: sends %j as %j, mapping %i pairs',
     (typed, sent, pairs) => {
       expect(prepareQuery(typed)).toMatchObject({ query: sent, mappedQuotePairs: pairs });
     },
@@ -691,10 +775,27 @@ describe('step order', () => {
     });
   });
 
+  it('drops the hyphen after a typographic closer left unmapped around straight quotes', () => {
+    expect(prepareQuery('“a "b" c”-devlog')).toMatchObject({
+      query: '“a "b" c”devlog',
+      mappedQuotePairs: 0,
+      droppedHyphens: [{ index: 9, excerpt: '”-devlog' }],
+    });
+  });
+
+  it('combines a skipped typographic pair, a clean pair with glued hyphen, and a real exclusion', () => {
+    expect(prepareQuery('“a "b" c” “zig”-devlog -rust')).toMatchObject({
+      query: '“a "b" c” "zig"-devlog -rust',
+      mappedQuotePairs: 1,
+      droppedHyphens: [],
+    });
+  });
+
   it('reports a query with nothing to rewrite as typed', () => {
     expect(prepareQuery('show me the code')).toEqual({
       query: 'show me the code',
       bytes: 16,
+      urlAlone: false,
       mappedQuotePairs: 0,
       droppedHyphens: [],
     });
@@ -816,6 +917,9 @@ describe('worst-case timing', () => {
     ['marks that open and close', repeat('“')],
     ['closers with no opener', repeat('”')],
     ['curly pairs', repeat('“a”')],
+    ['typographic pairs crossing straight pairs', repeat('“a "b" c” ')],
+    ['closer-as-opener pairs crossing straight pairs', repeat('«a "b" c» «d» ')],
+    ['one opener crossing many straight pairs', (n: number) => `“${repeat('"a" ')(n)}”`],
     ['separator and hyphen runs', repeat('=-')],
     ['glued hyphens before letters', repeat('=-a')],
     ['hyphen runs', repeat('-')],
