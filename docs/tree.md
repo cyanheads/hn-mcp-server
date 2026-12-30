@@ -1,6 +1,6 @@
 # hn-mcp-server - Directory Structure
 
-Generated on: 2026-12-17 18:18:47
+Generated on: 2026-12-30 01:15:17
 
 ```text
 hn-mcp-server/
@@ -141,7 +141,6 @@ hn-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   ├── split-changelog.ts
 │   └── tree.ts
@@ -159,6 +158,7 @@ hn-mcp-server/
 │   │       │   ├── get-user.tool.ts
 │   │       │   └── search-content.tool.ts
 │   │       ├── markdown-escape.ts
+│   │       ├── search-excerpt.ts
 │   │       ├── search-query.ts
 │   │       ├── size-input.ts
 │   │       ├── thread-cursor.ts
@@ -189,6 +189,7 @@ hn-mcp-server/
 │       ├── get-user.tool.test.ts
 │       ├── markdown-escape.test.ts
 │       ├── search-content.tool.test.ts
+│       ├── search-excerpt.test.ts
 │       ├── search-query.test.ts
 │       ├── size-input.test.ts
 │       ├── thread-cursor.test.ts

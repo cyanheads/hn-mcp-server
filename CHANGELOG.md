@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.5](changelog/0.7.x/0.7.5.md) — 2026-12-29
+
+Add opt-in search excerpt view (HN_EXCERPT_VIEW), ISO 8601 createdAt timestamps, and search pointers; accept empty optional search fields, disable trailing single-letter prefix matching, add compound and Boolean-operator notices, surface numeric retryAfter seconds, and adopt mcp-ts-core 0.13.29.
+
 ## [0.7.4](changelog/0.7.x/0.7.4.md) — 2026-12-23
 
 URL-alone searches turn off Algolia typo and prefix matching and show the fragment/tracking hint for host-first URLs; hn_get_user and comment search hits add childCount; crossed typographic quotes stay as typed; Algolia 403 and upstream 408 classify as rate-limited and unavailable.
