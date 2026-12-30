@@ -80,12 +80,14 @@ describe('escapeQuoted', () => {
 });
 
 describe('escapeLines', () => {
-  it('keeps line breaks as hard breaks, each later line after the indent', () => {
-    expect(escapeLines('one\ntwo\r\nthree\rfour', '  ')).toBe('one\\\n  two\\\n  three\\\n  four');
+  it('keeps line breaks as hard breaks, each later line after the indent, preserving CR verbatim', () => {
+    expect(escapeLines('one\ntwo\r\nthree\rfour', '  ')).toBe(
+      'one\\\n  two&#13;\\\n  three&#13;four',
+    );
   });
 
   it('keeps a blank line and leading spaces', () => {
-    expect(escapeLines('one\n\n    two', '  ')).toBe('one\\\n  \\\n  &#32;&#32;&#32;&#32;two');
+    expect(escapeLines('one\n\n    two', '  ')).toBe('one\\\n  \\\n  &#32;   two');
   });
 
   it('escapes a marker opening any line, so no line starts a block', () => {
