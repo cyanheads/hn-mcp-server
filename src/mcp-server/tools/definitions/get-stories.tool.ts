@@ -13,6 +13,7 @@ import {
   decodeHtmlEntities,
   extractDomain,
   getHnService,
+  isoSeconds,
   normalizeUrl,
   omittedSentence,
   rateLimitSentence,
@@ -150,6 +151,12 @@ export const getStories = tool('hn_get_stories', {
               .number()
               .optional()
               .describe('Unix timestamp when provided by HN. Omitted when unknown.'),
+            createdAt: z
+              .string()
+              .optional()
+              .describe(
+                'Creation time (ISO 8601 UTC, YYYY-MM-DDTHH:mm:ssZ), derived from time. Omitted when time is absent.',
+              ),
             descendants: z
               .number()
               .optional()
@@ -234,7 +241,7 @@ export const getStories = tool('hn_get_stories', {
         ...(domain && { domain }),
         ...(item.score != null && { score: item.score }),
         ...(item.by && { by: item.by }),
-        ...(item.time != null && { time: item.time }),
+        ...(item.time != null && { time: item.time, createdAt: isoSeconds(item.time) }),
         ...(item.descendants != null && { descendants: item.descendants }),
         ...(item.text && { text: stripHtml(item.text) }),
       };
@@ -307,10 +314,7 @@ export const getStories = tool('hn_get_stories', {
     }
 
     const lines = result.stories.map((s) => {
-      const date =
-        s.time != null
-          ? `${new Date(s.time * 1000).toISOString().slice(0, 10)} (t:${s.time})`
-          : null;
+      const date = [s.createdAt, s.time != null ? `(t:${s.time})` : null].filter(Boolean).join(' ');
       const meta = [
         `id:${s.id}`,
         s.type,

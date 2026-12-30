@@ -445,6 +445,7 @@ describe('hn_get_thread format', () => {
           id: 10,
           by: 'bob',
           time: 1001,
+          createdAt: '1970-01-01T00:16:41Z',
           text: 'Top-level',
           depth: 0,
           parentId: 1,
@@ -454,6 +455,7 @@ describe('hn_get_thread format', () => {
           id: 20,
           by: 'carol',
           time: 1002,
+          createdAt: '1970-01-01T00:16:42Z',
           text: 'Nested reply',
           depth: 1,
           parentId: 10,
@@ -471,12 +473,12 @@ describe('hn_get_thread format', () => {
         '',
         '---',
         '',
-        '**bob** (id:10 | depth:0 | parent:1 | 1 replies | 1970-01-01 00:16 (t:1001))',
+        '**bob** (id:10 | depth:0 | parent:1 | 1 replies | 1970-01-01T00:16:41Z (t:1001))',
         '> ```',
         '> Top-level',
         '> ```',
         '',
-        '**carol** (id:20 | depth:1 | parent:10 | 0 replies | 1970-01-01 00:16 (t:1002))',
+        '**carol** (id:20 | depth:1 | parent:10 | 0 replies | 1970-01-01T00:16:42Z (t:1002))',
         '> ```',
         '> Nested reply',
         '> ```',
@@ -491,7 +493,17 @@ describe('hn_get_thread format', () => {
   ])('states a reply count of %i on the root and in a comment header', (childCount, replies) => {
     const blocks = format({
       item: { id: 1, type: 'story', by: 'alice', title: 'T', childCount },
-      comments: [{ id: 10, by: 'bob', time: 1001, depth: 0, parentId: 1, childCount }],
+      comments: [
+        {
+          id: 10,
+          by: 'bob',
+          time: 1001,
+          createdAt: '1970-01-01T00:16:41Z',
+          depth: 0,
+          parentId: 1,
+          childCount,
+        },
+      ],
     });
 
     expect(firstText(blocks).split('\n')).toEqual([
@@ -500,7 +512,7 @@ describe('hn_get_thread format', () => {
       '',
       '---',
       '',
-      `**bob** (id:10 | depth:0 | parent:1 | ${replies} | 1970-01-01 00:16 (t:1001))`,
+      `**bob** (id:10 | depth:0 | parent:1 | ${replies} | 1970-01-01T00:16:41Z (t:1001))`,
     ]);
   });
 
@@ -508,12 +520,21 @@ describe('hn_get_thread format', () => {
     const blocks = format({
       item: { id: 1, type: 'story', by: 'alice', title: 'T', childCount: 1 },
       comments: [
-        { id: 10, by: 'alice', time: 1001, depth: 0, parentId: 1, childCount: 2, isOp: true },
+        {
+          id: 10,
+          by: 'alice',
+          time: 1001,
+          createdAt: '1970-01-01T00:16:41Z',
+          depth: 0,
+          parentId: 1,
+          childCount: 2,
+          isOp: true,
+        },
       ],
     });
 
     expect(firstText(blocks).split('\n').at(-1)).toBe(
-      '**alice (OP)** (id:10 | depth:0 | parent:1 | isOp:true | 2 replies | 1970-01-01 00:16 (t:1001))',
+      '**alice (OP)** (id:10 | depth:0 | parent:1 | isOp:true | 2 replies | 1970-01-01T00:16:41Z (t:1001))',
     );
   });
 
@@ -538,11 +559,21 @@ describe('hn_get_thread format', () => {
   it('heads a live comment that has no author with "unknown", not as deleted', () => {
     const blocks = format({
       item: { id: 1, type: 'story', by: 'alice', title: 'T', childCount: 1 },
-      comments: [{ id: 10, time: 1001, text: 'hi', depth: 0, parentId: 1, childCount: 0 }],
+      comments: [
+        {
+          id: 10,
+          time: 1001,
+          createdAt: '1970-01-01T00:16:41Z',
+          text: 'hi',
+          depth: 0,
+          parentId: 1,
+          childCount: 0,
+        },
+      ],
     });
 
     expect(firstText(blocks).split('\n').slice(5)).toEqual([
-      '**unknown** (id:10 | depth:0 | parent:1 | 0 replies | 1970-01-01 00:16 (t:1001))',
+      '**unknown** (id:10 | depth:0 | parent:1 | 0 replies | 1970-01-01T00:16:41Z (t:1001))',
       '> ```',
       '> hi',
       '> ```',
@@ -568,6 +599,7 @@ describe('hn_get_thread format', () => {
           id: 10,
           by: 'alice',
           time: 1001,
+          createdAt: '1970-01-01T00:16:41Z',
           text: 'Thanks for replies',
           depth: 0,
           parentId: 1,
@@ -578,6 +610,7 @@ describe('hn_get_thread format', () => {
           id: 11,
           by: 'bob',
           time: 1002,
+          createdAt: '1970-01-01T00:16:42Z',
           text: 'Comment',
           depth: 0,
           parentId: 1,
@@ -730,6 +763,7 @@ describe('hn_get_thread — security and edge cases', () => {
           id: 99,
           by: 'deeply_nested',
           time: 1000,
+          createdAt: '1970-01-01T00:16:40Z',
           text: 'way down here',
           depth: 15,
           parentId: 1,
@@ -740,7 +774,7 @@ describe('hn_get_thread — security and edge cases', () => {
     const blocks = getThread.format!(result);
     /** Four leading spaces would make a line indented code, so depth shows only in the header. */
     expect(firstText(blocks).split('\n').slice(5)).toEqual([
-      '**deeply_nested** (id:99 | depth:15 | parent:1 | 0 replies | 1970-01-01 00:16 (t:1000))',
+      '**deeply_nested** (id:99 | depth:15 | parent:1 | 0 replies | 1970-01-01T00:16:40Z (t:1000))',
       '> ```',
       '> way down here',
       '> ```',
@@ -1520,7 +1554,7 @@ describe('hn_get_thread — maxComments and depth above the per-call cap', () =>
         {
           kind: 'failed',
           id: 12,
-          error: rateLimited('throttled', { reason: 'upstream_rate_limited', retryAfter: '7' }),
+          error: rateLimited('throttled', { reason: 'upstream_rate_limited', retryAfter: 7 }),
         },
       ]);
 
@@ -4162,6 +4196,7 @@ describe('hn_get_thread — the story a comment root belongs to', () => {
       type: 'comment',
       by: 'dirck-norman',
       time: 1794578892,
+      createdAt: '2026-11-13T14:08:12Z',
       text: 'c50483709',
       childCount: 0,
       parent: 50482252,
@@ -4174,6 +4209,7 @@ describe('hn_get_thread — the story a comment root belongs to', () => {
       'type',
       'by',
       'time',
+      'createdAt',
       'text',
       'childCount',
       'parent',
@@ -4184,7 +4220,7 @@ describe('hn_get_thread — the story a comment root belongs to', () => {
     expect(sc).not.toHaveProperty('notice');
     expect(allText(result).split('\n').slice(0, 6)).toEqual([
       '## Comment by dirck-norman',
-      'id:50483709 | type:comment | parent:50482252 | story:"Jensen Huang resigns"#50467087 | by dirck-norman | 0 replies | 2026-11-13 (t:1794578892)',
+      'id:50483709 | type:comment | parent:50482252 | story:"Jensen Huang resigns"#50467087 | by dirck-norman | 0 replies | 2026-11-13T14:08:12Z (t:1794578892)',
       `[story link](<${huangUrl}>)`,
       '> ```',
       '> c50483709',
@@ -5071,5 +5107,441 @@ describe('hn_get_thread — HTTP 408 classification (#93)', () => {
     expect(getThread.errors?.find((e) => e.reason === 'upstream_unavailable')?.when).toBe(
       'The HN API answered with HTTP 408 or a 5xx status.',
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #99 — createdAt (ISO 8601 UTC) beside Unix time & time: 0 handling
+// ---------------------------------------------------------------------------
+
+describe('hn_get_thread — createdAt ISO 8601 timestamps (#99)', () => {
+  beforeEach(() => {
+    vi.mocked(getHnService).mockReturnValue(new HnService(4));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('emits createdAt beside time on story root and nested comments across depths > 1 with zero extra requests', async () => {
+    const { requested } = stubHnApi({
+      '/item/51070875.json': {
+        by: 'gotelemetry',
+        descendants: 3,
+        id: 51070875,
+        kids: [51071032],
+        score: 11,
+        time: 1798351077,
+        title: 'Why we still use SVG after moving our charts to Canvas',
+        type: 'story',
+        url: 'https://www.groundcover.com/blog/migrating-our-chart-library-from-svg-to-canvas-again',
+      },
+      '/item/51071032.json': {
+        by: 'necovek',
+        id: 51071032,
+        kids: [51072341],
+        parent: 51070875,
+        text: 'Top-level reply.',
+        time: 1798353075,
+        type: 'comment',
+      },
+      '/item/51072341.json': {
+        by: 'lenkite',
+        id: 51072341,
+        kids: [51072999],
+        parent: 51071032,
+        text: 'Second-level reply.',
+        time: 1798366563,
+        type: 'comment',
+      },
+      '/item/51072999.json': {
+        by: 'sparse_user',
+        id: 51072999,
+        parent: 51072341,
+        text: 'Third-level reply without time.',
+        type: 'comment',
+      },
+    });
+
+    const result = await runToolContract(getThread, { itemId: 51070875, depth: 3 } as never, {
+      context: { errors: getThread.errors },
+    });
+
+    expect(result.isError).toBeFalsy();
+    /** 1 root + 3 comments — zero extra upstream requests. */
+    expect(requested()).toHaveLength(4);
+
+    const sc = result.structuredContent as {
+      item: { id: number; time?: number; createdAt?: string };
+      comments: Array<{ id: number; depth: number; time?: number; createdAt?: string }>;
+    };
+    expect(sc.item.time).toBe(1798351077);
+    expect(sc.item.createdAt).toBe('2026-12-27T05:57:57Z');
+    expect(sc.comments.map((c) => [c.id, c.depth, c.time, c.createdAt])).toEqual([
+      [51071032, 0, 1798353075, '2026-12-27T06:31:15Z'],
+      [51072341, 1, 1798366563, '2026-12-27T10:16:03Z'],
+      [51072999, 2, undefined, undefined],
+    ]);
+    expect(sc.comments[2]).not.toHaveProperty('time');
+    expect(sc.comments[2]).not.toHaveProperty('createdAt');
+
+    const text = result.content
+      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n');
+    expect(text).toContain('2026-12-27T05:57:57Z (t:1798351077)');
+    expect(text).toContain('2026-12-27T06:31:15Z (t:1798353075)');
+    expect(text).toContain('2026-12-27T10:16:03Z (t:1798366563)');
+    expect(text).toContain('**sparse_user** (id:51072999 | depth:2 | parent:51072341 | 0 replies)');
+  });
+
+  it('emits and renders Unix 0 as 1970-01-01T00:00:00Z (t:0) on both root and nested comments', async () => {
+    stubHnApi({
+      '/item/1.json': {
+        id: 1,
+        type: 'story',
+        by: 'op',
+        title: 'Epoch Root',
+        time: 0,
+        kids: [2],
+      },
+      '/item/2.json': {
+        id: 2,
+        type: 'comment',
+        by: 'first',
+        parent: 1,
+        text: 'Depth 0 at epoch',
+        time: 0,
+        kids: [3],
+      },
+      '/item/3.json': {
+        id: 3,
+        type: 'comment',
+        by: 'second',
+        parent: 2,
+        text: 'Depth 1 at epoch',
+        time: 0,
+      },
+    });
+
+    const result = await runToolContract(getThread, { itemId: 1, depth: 2 } as never, {
+      context: { errors: getThread.errors },
+    });
+
+    expect(result.isError).toBeFalsy();
+    const sc = result.structuredContent as {
+      item: { time?: number; createdAt?: string };
+      comments: Array<{ id: number; time?: number; createdAt?: string }>;
+    };
+    expect(sc.item.time).toBe(0);
+    expect(sc.item.createdAt).toBe('1970-01-01T00:00:00Z');
+    expect(sc.comments.map((c) => [c.id, c.time, c.createdAt])).toEqual([
+      [2, 0, '1970-01-01T00:00:00Z'],
+      [3, 0, '1970-01-01T00:00:00Z'],
+    ]);
+
+    const text = result.content
+      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n');
+    expect(text).toContain('id:1 | type:story | by op | 1 replies | 1970-01-01T00:00:00Z (t:0)');
+    expect(text).toContain(
+      '**first** (id:2 | depth:0 | parent:1 | 1 replies | 1970-01-01T00:00:00Z (t:0))',
+    );
+    expect(text).toContain(
+      '**second** (id:3 | depth:1 | parent:2 | 0 replies | 1970-01-01T00:00:00Z (t:0))',
+    );
+  });
+
+  it('emits createdAt on poll root, pollopt root, job root, and deleted/dead roots while leaving poll options[] untouched', async () => {
+    stubHnApi({
+      '/item/3746692.json': {
+        by: 'GreekOphion',
+        descendants: 570,
+        id: 3746692,
+        parts: [3746693],
+        score: 2423,
+        text: 'Pick a language.',
+        time: 1332530377,
+        title: "Poll: What's Your Favorite Programming Language?",
+        type: 'poll',
+      },
+      '/item/3746693.json': {
+        by: 'GreekOphion',
+        id: 3746693,
+        poll: 3746692,
+        score: 106,
+        text: 'Actionscript',
+        time: 1332530377,
+        type: 'pollopt',
+      },
+      '/item/51060154.json': {
+        by: 'ukd1',
+        id: 51060154,
+        score: 1,
+        time: 1798286409,
+        title: '9 Mothers (YC P26) Is Hiring in Austin, TX',
+        type: 'job',
+        url: 'https://9mothers.com/careers',
+      },
+      '/item/9990.json': {
+        id: 9990,
+        type: 'comment',
+        deleted: true,
+        time: 1798353075,
+        parent: 51070875,
+      },
+      '/item/51070875.json': null,
+      '/item/9991.json': {
+        id: 9991,
+        type: 'story',
+        by: 'flagged_user',
+        dead: true,
+        title: 'Dead story',
+        time: 1798353075,
+      },
+    });
+
+    const pollRes = await runToolContract(getThread, { itemId: 3746692, depth: 0 } as never, {
+      context: { errors: getThread.errors },
+    });
+    const pollSc = pollRes.structuredContent as {
+      item: { time?: number; createdAt?: string; options?: Array<Record<string, unknown>> };
+    };
+    expect(pollSc.item.time).toBe(1332530377);
+    expect(pollSc.item.createdAt).toBe('2012-03-23T19:19:37Z');
+    expect(pollSc.item.options).toEqual([{ id: 3746693, text: 'Actionscript', score: 106 }]);
+    expect(pollSc.item.options?.[0]).not.toHaveProperty('time');
+    expect(pollSc.item.options?.[0]).not.toHaveProperty('createdAt');
+
+    const optRes = await runToolContract(getThread, { itemId: 3746693, depth: 0 } as never, {
+      context: { errors: getThread.errors },
+    });
+    const optSc = optRes.structuredContent as { item: { time?: number; createdAt?: string } };
+    expect(optSc.item.time).toBe(1332530377);
+    expect(optSc.item.createdAt).toBe('2012-03-23T19:19:37Z');
+
+    const jobRes = await runToolContract(getThread, { itemId: 51060154, depth: 0 } as never, {
+      context: { errors: getThread.errors },
+    });
+    const jobSc = jobRes.structuredContent as { item: { time?: number; createdAt?: string } };
+    expect(jobSc.item.createdAt).toBe('2026-12-26T12:00:09Z');
+
+    const delRes = await runToolContract(getThread, { itemId: 9990, depth: 0 } as never, {
+      context: { errors: getThread.errors },
+    });
+    const delSc = delRes.structuredContent as {
+      item: { deleted?: boolean; time?: number; createdAt?: string; storyId?: number };
+    };
+    expect(delSc.item.deleted).toBe(true);
+    expect(delSc.item.time).toBe(1798353075);
+    expect(delSc.item.createdAt).toBe('2026-12-27T06:31:15Z');
+    expect(delSc.item.storyId).toBeUndefined();
+
+    const deadRes = await runToolContract(getThread, { itemId: 9991, depth: 0 } as never, {
+      context: { errors: getThread.errors },
+    });
+    const deadSc = deadRes.structuredContent as {
+      item: { dead?: boolean; time?: number; createdAt?: string };
+    };
+    expect(deadSc.item.dead).toBe(true);
+    expect(deadSc.item.time).toBe(1798353075);
+    expect(deadSc.item.createdAt).toBe('2026-12-27T06:31:15Z');
+  });
+
+  it('omits createdAt when root time is absent and truncates fractional timestamps', async () => {
+    stubHnApi({
+      '/item/8001.json': { id: 8001, type: 'story', title: 'No Time' },
+      '/item/8002.json': { id: 8002, type: 'story', title: 'Fractional', time: 1798351077.9 },
+    });
+
+    const sparseRes = await runToolContract(getThread, { itemId: 8001, depth: 0 } as never, {
+      context: { errors: getThread.errors },
+    });
+    const sparseSc = sparseRes.structuredContent as { item: Record<string, unknown> };
+    expect(sparseSc.item).not.toHaveProperty('time');
+    expect(sparseSc.item).not.toHaveProperty('createdAt');
+
+    const fracRes = await runToolContract(getThread, { itemId: 8002, depth: 0 } as never, {
+      context: { errors: getThread.errors },
+    });
+    const fracSc = fracRes.structuredContent as { item: { time?: number; createdAt?: string } };
+    expect(fracSc.item.time).toBe(1798351077.9);
+    expect(fracSc.item.createdAt).toBe('2026-12-27T05:57:57Z');
+  });
+
+  it('preserves createdAt on comment roots with resolved storyId across cursor pagination', async () => {
+    stubHnApi({
+      '/item/51107070.json': {
+        id: 51107070,
+        type: 'story',
+        by: 'op',
+        title: 'The First Collisions for MD5 + SHA-1 and MD5 + SHA-0',
+        time: 1798566000,
+      },
+      '/item/51107749.json': {
+        id: 51107749,
+        type: 'comment',
+        by: 'JoshTriplett',
+        parent: 51107070,
+        text: 'Parent comment',
+        time: 1798568868,
+        kids: [51108177, 51109198],
+      },
+      '/item/51108177.json': {
+        id: 51108177,
+        type: 'comment',
+        by: 'tptacek',
+        parent: 51107749,
+        text: 'First reply',
+        time: 1798570816,
+      },
+      '/item/51109198.json': {
+        id: 51109198,
+        type: 'comment',
+        by: 'op',
+        parent: 51107749,
+        text: 'Second reply',
+        time: 1798571000,
+      },
+    });
+
+    const page1 = await runToolContract(
+      getThread,
+      { itemId: 51107749, depth: 1, maxComments: 1 } as never,
+      { context: { errors: getThread.errors } },
+    );
+    const sc1 = page1.structuredContent as {
+      item: { storyId?: number; createdAt?: string };
+      comments: Array<{ id: number; createdAt?: string }>;
+      nextCursor?: string;
+    };
+    expect(sc1.item.storyId).toBe(51107070);
+    expect(sc1.item.createdAt).toBe('2026-12-29T18:27:48Z');
+    expect(sc1.comments).toMatchObject([{ id: 51108177, createdAt: '2026-12-29T19:00:16Z' }]);
+    expect(sc1.nextCursor).toBeDefined();
+
+    const page2 = await runToolContract(
+      getThread,
+      { itemId: 51107749, depth: 1, maxComments: 1, cursor: sc1.nextCursor } as never,
+      { context: { errors: getThread.errors } },
+    );
+    const sc2 = page2.structuredContent as {
+      item: { storyId?: number; createdAt?: string };
+      comments: Array<{ id: number; createdAt?: string }>;
+    };
+    expect(sc2.item.storyId).toBe(51107070);
+    expect(sc2.item.createdAt).toBe('2026-12-29T18:27:48Z');
+    expect(sc2.comments).toMatchObject([{ id: 51109198, createdAt: '2026-12-29T19:03:20Z' }]);
+  });
+
+  it('format() renders createdAt directly and guards createdAt and time independently on root and comments', () => {
+    const sentinel = firstText(
+      getThread.format!({
+        item: {
+          id: 1,
+          type: 'story',
+          title: 'Sentinel',
+          time: 900000001,
+          createdAt: 'MCPPARITY1Z',
+          childCount: 3,
+        },
+        comments: [
+          {
+            id: 2,
+            by: 'a',
+            time: 900000002,
+            createdAt: 'MCPPARITY2Z',
+            depth: 0,
+            parentId: 1,
+            childCount: 0,
+          },
+          {
+            id: 3,
+            by: 'b',
+            createdAt: '2026-12-27T05:57:57Z',
+            depth: 0,
+            parentId: 1,
+            childCount: 0,
+          },
+          {
+            id: 4,
+            by: 'c',
+            time: 0,
+            depth: 0,
+            parentId: 1,
+            childCount: 0,
+          },
+        ],
+      }),
+    );
+
+    expect(sentinel).toContain('id:1 | type:story | 3 replies | MCPPARITY1Z (t:900000001)');
+    expect(sentinel).toContain(
+      '**a** (id:2 | depth:0 | parent:1 | 0 replies | MCPPARITY2Z (t:900000002))',
+    );
+    expect(sentinel).toContain(
+      '**b** (id:3 | depth:0 | parent:1 | 0 replies | 2026-12-27T05:57:57Z)',
+    );
+    expect(sentinel).toContain('**c** (id:4 | depth:0 | parent:1 | 0 replies | (t:0))');
+
+    const rootCreatedAtOnly = firstText(
+      getThread.format!({
+        item: {
+          id: 5,
+          type: 'story',
+          title: 'Only ISO',
+          createdAt: '2026-12-27T05:57:57Z',
+          childCount: 0,
+        },
+        comments: [],
+      }),
+    );
+    expect(rootCreatedAtOnly).toContain('id:5 | type:story | 0 replies | 2026-12-27T05:57:57Z');
+    expect(rootCreatedAtOnly).not.toContain('(t:');
+
+    const rootZeroOnly = firstText(
+      getThread.format!({
+        item: { id: 6, type: 'story', title: 'Only Zero', time: 0, childCount: 0 },
+        comments: [],
+      }),
+    );
+    expect(rootZeroOnly).toContain('id:6 | type:story | 0 replies | (t:0)');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #100 — hn_get_thread description guidance for hn_search_content
+// ---------------------------------------------------------------------------
+
+describe('hn_get_thread — description guidance (#100)', () => {
+  it('preserves recursive traversal, depth 0, and nextCursor details while pointing to hn_search_content for in-thread comment search', () => {
+    const desc = getThread.description;
+
+    /** Single cohesive paragraph, no newlines or bullets. */
+    expect(desc).not.toContain('\n');
+    expect(desc).not.toMatch(/^\s*[-*]/m);
+
+    /** Preserved existing capabilities and caveats. */
+    expect(desc).toContain(
+      'Get an item and its comment tree as a threaded discussion, with child comments resolved recursively.',
+    );
+    expect(desc).toContain('Use depth 0 for an item-only lookup.');
+    expect(desc).toContain(
+      'A long thread comes back in pages: pass the returned nextCursor as cursor to continue.',
+    );
+
+    /** Added #100 guidance. */
+    expect(desc).toContain('hn_search_content');
+    expect(desc).toContain('storyId');
+    expect(desc).toMatch(/tags\s+"comment"/);
+    expect(desc).toContain('query');
+    expect(desc).toContain('item.id');
+    expect(desc).toMatch(/story or poll/);
+    expect(desc).toContain('item.storyId');
+    expect(desc).toMatch(/when resolved.*comment root|comment root.*when resolved/);
+    expect(desc).toMatch(/totalHits is exact only when totalHitsExact is true/);
+    expect(desc).not.toMatch(/Treat totalHits/i);
+    expect(desc).toMatch(/search index can lag HN/i);
   });
 });

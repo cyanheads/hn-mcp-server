@@ -98,8 +98,7 @@ const LITERAL_TITLE_RENDERED =
   '\\<em>hi\\</em> \\[x\\](https://y.test) \\_\\_init\\_\\_ \\&copy; \\\\';
 
 const T = 1_700_000_000;
-const DAY = '2023-11-14 (t:1700000000)';
-const MINUTE = '2023-11-14 22:13 (t:1700000000)';
+const ISO = '2023-11-14T22:13:20Z (t:1700000000)';
 
 /** Item 9828205: a comment with two code blocks. */
 const CODE_HTML =
@@ -223,7 +222,7 @@ describe('hn_get_thread — upstream text in content[]', () => {
     expect(text).toBe(
       [
         '## The \\<Dialog> Element',
-        'id:34759527 | type:story | 339 pts | by cardamomo | 152 comments | 1 replies | 2023-02-12 (t:1676173889)',
+        'id:34759527 | type:story | 339 pts | by cardamomo | 152 comments | 1 replies | 2023-02-12T03:51:29Z (t:1676173889)',
         '[link](<https://developer.mozilla.org/en-US/docs/Web/HTML/Element/dialog>)',
       ].join('\n'),
     );
@@ -274,7 +273,7 @@ describe('hn_get_thread — upstream text in content[]', () => {
       '- a\n\n    [X]: https://evil.test\n\n\t[Y]: https://evil.test\n\n[Z\n]: https://evil.test',
     );
     expect(text.split('\n').slice(5)).toEqual([
-      `**alice** (id:101 | depth:0 | parent:100 | 0 replies | ${MINUTE})`,
+      `**alice** (id:101 | depth:0 | parent:100 | 0 replies | ${ISO})`,
       '> ```',
       '> - a',
       '>',
@@ -311,7 +310,7 @@ describe('hn_get_thread — upstream text in content[]', () => {
         '',
         '---',
         '',
-        `**alice** (id:101 | depth:0 | parent:100 | 0 replies | ${MINUTE})`,
+        `**alice** (id:101 | depth:0 | parent:100 | 0 replies | ${ISO})`,
         '> ```',
         '> Agreed.',
         '>',
@@ -357,19 +356,19 @@ describe('hn_get_thread — upstream text in content[]', () => {
     expect(text).toBe(
       [
         '## Rendering \\*test\\*',
-        `id:1 | type:story | 7 pts | by op | 3 comments | 1 replies | ${DAY}`,
+        `id:1 | type:story | 7 pts | by op | 3 comments | 1 replies | ${ISO}`,
         '[link](<https://x.test/a_b*c>)',
         ...quoted('', BODY_LINES, BODY_FENCE),
         '',
         '---',
         '',
-        `**snake_user** (id:10 | depth:0 | parent:1 | 1 replies | ${MINUTE})`,
+        `**snake_user** (id:10 | depth:0 | parent:1 | 1 replies | ${ISO})`,
         ...quoted('', BODY_LINES, BODY_FENCE),
         '',
-        `**u20** (id:20 | depth:1 | parent:10 | 1 replies | ${MINUTE})`,
+        `**u20** (id:20 | depth:1 | parent:10 | 1 replies | ${ISO})`,
         ...quoted('', BODY_LINES, BODY_FENCE),
         '',
-        `**u30** (id:30 | depth:2 | parent:20 | 0 replies | ${MINUTE})`,
+        `**u30** (id:30 | depth:2 | parent:20 | 0 replies | ${ISO})`,
         ...quoted('', BODY_LINES, BODY_FENCE),
       ].join('\n'),
     );
@@ -398,7 +397,7 @@ describe('hn_get_thread — upstream text in content[]', () => {
     expect(text.split('\n').slice(5)).toEqual(
       Array.from({ length: 10 }, (_, i) => [
         ...(i === 0 ? [] : ['']),
-        `**u${10 + i}** (id:${10 + i} | depth:${i} | parent:${i === 0 ? 1 : 9 + i} | 1 replies | ${MINUTE})`,
+        `**u${10 + i}** (id:${10 + i} | depth:${i} | parent:${i === 0 ? 1 : 9 + i} | 1 replies | ${ISO})`,
         '> ```',
         `> body ${i}`,
         '> ```',
@@ -422,7 +421,7 @@ describe('hn_get_thread — upstream text in content[]', () => {
     const { text } = await call(getThread, { itemId: 1, depth: 1 });
 
     expect(text.split('\n').slice(5)).toEqual([
-      '**JoshTriplett** (id:9828205 | depth:0 | parent:1 | 0 replies | 2015-07-03 22:12 (t:1435961542))',
+      '**JoshTriplett** (id:9828205 | depth:0 | parent:1 | 0 replies | 2015-07-03T22:12:22Z (t:1435961542))',
       ...quoted('', CODE_LINES),
     ]);
   });
@@ -546,19 +545,19 @@ describe('hn_get_thread — upstream text in content[]', () => {
     expect(comment.text).toBe(
       [
         '## Comment by \\_\\_x\\_\\_',
-        `id:7 | type:comment | parent:3 | story:"Story"#3 | by \\_\\_x\\_\\_ | 2 replies | ${DAY}`,
+        `id:7 | type:comment | parent:3 | story:"Story"#3 | by \\_\\_x\\_\\_ | 2 replies | ${ISO}`,
         '> ```',
         '> c',
         '> ```',
         '',
         '---',
         '',
-        `**\\_y** (id:8 | depth:0 | parent:7 | 0 replies | ${MINUTE})`,
+        `**\\_y** (id:8 | depth:0 | parent:7 | 0 replies | ${ISO})`,
         '> ```',
         '> r',
         '> ```',
         '',
-        `**\\_\\_op\\_\\_ (OP)** (id:9 | depth:0 | parent:7 | isOp:true | 0 replies | ${MINUTE})`,
+        `**\\_\\_op\\_\\_ (OP)** (id:9 | depth:0 | parent:7 | isOp:true | 0 replies | ${ISO})`,
         '> ```',
         '> s',
         '> ```',
@@ -639,14 +638,19 @@ describe('hn_get_thread — upstream text in content[]', () => {
     );
   });
 
-  it("escapes a 429's Retry-After inside the rate-limit notice on both surfaces", async () => {
+  it('drops a non-RFC Retry-After header rather than leaking raw upstream text into the rate-limit notice', async () => {
+    /**
+     * `fetchWithTimeout` parses `Retry-After` strictly per RFC 9110 into whole
+     * non-negative seconds (`number`), so a non-RFC header carrying Markdown or
+     * arbitrary upstream text never populates `error.data.retryAfter` or the
+     * notice; the notice falls back to `several seconds`.
+     */
     serve({
       1: { id: 1, type: 'story', by: 'op', title: 'T', descendants: 2, kids: [10, 11] },
       10: { id: 10, type: 'comment', by: 'alice', time: T, parent: 1, text: 'hi' },
       11: httpStatus(429, { 'Retry-After': '**Tue**, [x](y) _soon_' }),
     });
 
-    /** A Retry-After that is not delta-seconds is not honored, so the retry ladder backs off on its own clock. */
     vi.useFakeTimers();
     const pending = runToolContract(getThread, { itemId: 1, depth: 1 } as never, {
       context: { errors: getThread.errors },
@@ -658,13 +662,38 @@ describe('hn_get_thread — upstream text in content[]', () => {
     const text = result.content
       .map((block) => (block.type === 'text' ? block.text : ''))
       .join('\n');
-    const wait =
-      'Wait until \\*\\*Tue\\*\\*, \\[x\\](y) \\_soon\\_, then pass nextCursor as cursor';
+    const wait = 'Wait several seconds, then pass nextCursor as cursor';
 
     expect(sc.truncationReason).toBe('rate_limited');
     expect(sc.notice).toContain(wait);
     expect(text).toContain(wait);
     expect(text).not.toContain('**Tue**');
+    expect(text).not.toContain('[x](y)');
+  });
+
+  it('renders an HTTP-date Retry-After as whole seconds inside the rate-limit notice on both surfaces', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-29T00:00:00.000Z'));
+    serve({
+      1: { id: 1, type: 'story', by: 'op', title: 'T', descendants: 2, kids: [10, 11] },
+      10: { id: 10, type: 'comment', by: 'alice', time: T, parent: 1, text: 'hi' },
+      11: httpStatus(429, { 'Retry-After': 'Tue, 29 Dec 2026 00:02:00 GMT' }),
+    });
+
+    const result = await runToolContract(getThread, { itemId: 1, depth: 1 } as never, {
+      context: { errors: getThread.errors },
+    });
+    vi.useRealTimers();
+    const sc = result.structuredContent as any;
+    const text = result.content
+      .map((block) => (block.type === 'text' ? block.text : ''))
+      .join('\n');
+    const wait = 'Wait 120 seconds, then pass nextCursor as cursor';
+
+    expect(sc.truncationReason).toBe('rate_limited');
+    expect(sc.notice).toContain(wait);
+    expect(text).toContain(wait);
+    expect(text).not.toContain('GMT');
   });
 });
 
@@ -716,15 +745,15 @@ describe('hn_get_user — upstream text in content[]', () => {
     expect(text).toBe(
       [
         '## snake_user',
-        '**Karma:** 5 | **Joined:** Sep 2020 (t:1600000000) | **Total submissions:** 2',
+        '**Karma:** 5 | **Joined:** 2020-09-13T12:26:40Z (t:1600000000) | **Total submissions:** 2',
         '',
         ...quoted('', BODY_LINES, BODY_FENCE),
         '',
         '### Submissions',
-        '- **[comment]** — id:8 | parent:7 | 0 replies | 2020-09-13 (t:1600000000)',
+        '- **[comment]** — id:8 | parent:7 | 0 replies | 2020-09-13T12:26:40Z (t:1600000000)',
         ...quoted('  ', BODY_LINES, BODY_FENCE),
         '',
-        '- **The \\<Dialog> a\\*\\* — id:9 \\| 9999 pts** — id:7 | story | 1 pts | 0 comments | 0 replies | 2020-09-13 (t:1600000000)',
+        '- **The \\<Dialog> a\\*\\* — id:9 \\| 9999 pts** — id:7 | story | 1 pts | 0 comments | 0 replies | 2020-09-13T12:26:40Z (t:1600000000)',
         '  [link](<https://x.test/a_b*c>)',
       ].join('\n'),
     );
@@ -762,7 +791,7 @@ describe('hn_get_user — upstream text in content[]', () => {
     const { text } = await call(getUser, { username: 'u', includeSubmissions: true });
 
     expect(text.split('\n').at(-1)).toBe(
-      `- **${LITERAL_TITLE_RENDERED}** — id:7 | story | 0 replies | 2020-09-13 (t:1600000000)`,
+      `- **${LITERAL_TITLE_RENDERED}** — id:7 | story | 0 replies | 2020-09-13T12:26:40Z (t:1600000000)`,
     );
   });
 });
@@ -813,15 +842,15 @@ describe('hn_get_stories — upstream text in content[]', () => {
         '## top stories',
         '',
         '[1] The \\<Dialog> Element (developer.mozilla.org)',
-        'id:11 | story | 339 pts | by cardamomo | 152 comments | 2023-02-12 (t:1676173889)',
+        'id:11 | story | 339 pts | by cardamomo | 152 comments | 2023-02-12T03:51:29Z (t:1676173889)',
         '[link](<https://developer.mozilla.org/en-US/docs/Web/HTML/Element/dialog>)',
         '',
         '[2] a < b \\[pdf\\] snake_case',
-        `id:12 | story | 5 pts | by snake_user | 0 comments | ${DAY}`,
+        `id:12 | story | 5 pts | by snake_user | 0 comments | ${ISO}`,
         ...quoted('', BODY_LINES, BODY_FENCE),
         '',
         `[3] ${LITERAL_TITLE_RENDERED}`,
-        `id:13 | job | ${DAY}`,
+        `id:13 | job | ${ISO}`,
       ].join('\n'),
     );
   });
@@ -855,11 +884,11 @@ describe('hn_get_stories — upstream text in content[]', () => {
         '## new stories',
         '',
         '[1] a \\_b\\_ \\&copy; c (example.com)',
-        'id:7 | story | 1 pts | by \\_\\_x\\_\\_ | 0 comments | 1970-01-01 (t:1)',
+        'id:7 | story | 1 pts | by \\_\\_x\\_\\_ | 0 comments | 1970-01-01T00:00:01Z (t:1)',
         '[link](<https://example.com/pkg/__init__.py>)',
         '',
         '[2] T (\\_a\\_.x.test)',
-        'id:8 | story | by u | 1970-01-01 (t:1)',
+        'id:8 | story | by u | 1970-01-01T00:00:01Z (t:1)',
         'link (ftp://\\_a\\_.x.test/\\_b\\_)',
       ].join('\n'),
     );
@@ -1377,8 +1406,8 @@ describe('entity-encoded titles', () => {
       'Using <details> for menus and dialogs (2019)',
     ]);
     expect(user.text.split('\n').slice(-2)).toEqual([
-      `- **Samsung steals girl from Apple’s ad for its own.** — id:3409539 | story | 0 replies | ${DAY}`,
-      `- **Using \\<details> for menus and dialogs (2019)** — id:26915706 | story | 0 replies | ${DAY}`,
+      `- **Samsung steals girl from Apple’s ad for its own.** — id:3409539 | story | 0 replies | ${ISO}`,
+      `- **Using \\<details> for menus and dialogs (2019)** — id:26915706 | story | 0 replies | ${ISO}`,
     ]);
   });
 
@@ -1475,7 +1504,7 @@ describe('italics come back as *…* in every body, inside the fence (#88)', () 
         '',
         '---',
         '',
-        `**alistairSH** (id:50600204 | depth:0 | parent:1 | 0 replies | ${MINUTE})`,
+        `**alistairSH** (id:50600204 | depth:0 | parent:1 | 0 replies | ${ISO})`,
         ...quoted('', QUOTING_LINES),
       ].join('\n'),
     );
@@ -1502,12 +1531,12 @@ describe('italics come back as *…* in every body, inside the fence (#88)', () 
     expect(text).toBe(
       [
         '## u',
-        '**Karma:** 1 | **Joined:** Sep 2020 (t:1600000000) | **Total submissions:** 1',
+        '**Karma:** 1 | **Joined:** 2020-09-13T12:26:40Z (t:1600000000) | **Total submissions:** 1',
         '',
         ...quoted('', QUOTING_LINES),
         '',
         '### Submissions',
-        '- **[comment]** — id:8 | parent:7 | 0 replies | 2020-09-13 (t:1600000000)',
+        '- **[comment]** — id:8 | parent:7 | 0 replies | 2020-09-13T12:26:40Z (t:1600000000)',
         ...quoted('  ', ['a*b*c']),
       ].join('\n'),
     );
@@ -1527,7 +1556,7 @@ describe('italics come back as *…* in every body, inside the fence (#88)', () 
         '## ask stories',
         '',
         '[1] Ask HN: x',
-        `id:12 | story | by u | ${DAY}`,
+        `id:12 | story | by u | ${ISO}`,
         ...quoted('', QUOTING_LINES),
       ].join('\n'),
     );
@@ -1631,6 +1660,198 @@ describe('a highlight keeps the text its body typed as numeric references', () =
       '',
       '> match — terms: incorrect, model, failure | body:',
       ...quoted('', highlight),
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Whole-second ISO 8601 UTC timestamps across Markdown links & fenced bodies
+// ---------------------------------------------------------------------------
+
+describe('ISO 8601 UTC timestamps (#99) — clean CommonMark rendering across tools', () => {
+  it('renders whole-second ISO timestamps (including epoch 0) cleanly beside escaped titles, links, and fenced bodies', async () => {
+    serve(
+      {
+        51070875: {
+          id: 51070875,
+          type: 'story',
+          by: 'gotelemetry',
+          title: 'Why we still use <SVG> [charts]',
+          url: 'https://www.groundcover.com/blog/svg-to-canvas',
+          score: 11,
+          descendants: 1,
+          time: 1798351077,
+          kids: [51071032],
+        },
+        51071032: {
+          id: 51071032,
+          type: 'comment',
+          by: 'necovek',
+          parent: 51070875,
+          text: 'Check <i>this</i> out.',
+          time: 0,
+        },
+      },
+      {
+        '/topstories.json': [51070875],
+        '/user/ancient.json': {
+          id: 'ancient',
+          karma: 1,
+          created: 0,
+          submitted: [51070875, 51071032],
+        },
+      },
+    );
+
+    const stories = await call(getStories, { feed: 'top', count: 1 });
+    expect(stories.sc.stories[0].createdAt).toBe('2026-12-27T05:57:57Z');
+    expect(stories.text).toBe(
+      [
+        '## top stories',
+        '',
+        '[1] Why we still use \\<SVG> \\[charts\\] (groundcover.com)',
+        'id:51070875 | story | 11 pts | by gotelemetry | 1 comments | 2026-12-27T05:57:57Z (t:1798351077)',
+        '[link](<https://www.groundcover.com/blog/svg-to-canvas>)',
+      ].join('\n'),
+    );
+
+    const thread = await call(getThread, { itemId: 51070875, depth: 1 });
+    expect(thread.sc.item.createdAt).toBe('2026-12-27T05:57:57Z');
+    expect(thread.sc.comments[0].createdAt).toBe('1970-01-01T00:00:00Z');
+    expect(thread.text).toBe(
+      [
+        '## Why we still use \\<SVG> \\[charts\\]',
+        'id:51070875 | type:story | 11 pts | by gotelemetry | 1 comments | 1 replies | 2026-12-27T05:57:57Z (t:1798351077)',
+        '[link](<https://www.groundcover.com/blog/svg-to-canvas>)',
+        '',
+        '---',
+        '',
+        '**necovek** (id:51071032 | depth:0 | parent:51070875 | 0 replies | 1970-01-01T00:00:00Z (t:0))',
+        '> ```',
+        '> Check *this* out.',
+        '> ```',
+      ].join('\n'),
+    );
+
+    const user = await call(getUser, { username: 'ancient', includeSubmissions: true });
+    expect(user.sc.user.createdAt).toBe('1970-01-01T00:00:00Z');
+    expect(user.sc.submissions.map((s: { createdAt?: string }) => s.createdAt)).toEqual([
+      '2026-12-27T05:57:57Z',
+      '1970-01-01T00:00:00Z',
+    ]);
+    expect(user.text).toBe(
+      [
+        '## ancient',
+        '**Karma:** 1 | **Joined:** 1970-01-01T00:00:00Z (t:0) | **Total submissions:** 2',
+        '',
+        '### Submissions',
+        '- **Why we still use \\<SVG> \\[charts\\]** — id:51070875 | story | 11 pts | 1 comments | 1 replies | 2026-12-27T05:57:57Z (t:1798351077)',
+        '  [link](<https://www.groundcover.com/blog/svg-to-canvas>)',
+        '- **[comment]** — id:51071032 | parent:51070875 | 0 replies | 1970-01-01T00:00:00Z (t:0)',
+        '  > ```',
+        '  > Check *this* out.',
+        '  > ```',
+      ].join('\n'),
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Excerpt view (#98) — CommonMark round-trip parity
+// ---------------------------------------------------------------------------
+
+describe('hn_search_content view "excerpt" (#98) — CommonMark round-trip parity', () => {
+  it('renders adversarial Markdown, backtick fences, and link reference defs inside quoteBody with a separated hn_get_thread pointer and match footer', async () => {
+    serveSearch([
+      {
+        objectID: '77777',
+        author: 'alice',
+        created_at: '2026-12-27T05:57:57Z',
+        story_id: 77000,
+        parent_id: 77000,
+        story_title: 'Security & [Markdown]',
+        _tags: ['comment', 'author_alice', 'story_77000'],
+        comment_text: BODY_HTML,
+        _highlightResult: {
+          comment_text: {
+            matchLevel: 'full',
+            matchedWords: ['indented'],
+            value: BODY_HTML.replace('indented', '<em>indented</em>'),
+          },
+        },
+      },
+    ]);
+
+    const { sc, text } = await call(searchHn, {
+      query: 'indented',
+      tags: 'comment',
+      view: 'excerpt',
+    });
+
+    const expectedExcerpt =
+      '…x --- **x** (id:1 | depth:0 | parent:2) > q [a](https://b.test) <img src=x> Vec<T> is *b* _c_ &copy; ``` indented [1]: https://evil.test > [deleted]: https://evil.test';
+
+    expect(sc.hits[0].excerpt).toBe(expectedExcerpt);
+    expect(sc.hits[0].text).toBeUndefined();
+    expect(JSON.parse(JSON.stringify(sc.hits[0]))).not.toHaveProperty('text');
+    expect(sc.hits[0].highlights).toEqual({ matchedWords: ['indented'] });
+    expect(sc.criteria).toMatchObject({ tags: 'comment', view: 'excerpt' });
+
+    expect(text.split('\n').slice(2)).toEqual([
+      '### Comment on "Security & \\[Markdown\\]" (story id:77000)',
+      'id:77777 | type:comment | parent:77000 | alice | 0 replies | 2026-12-27T05:57:57Z',
+      ...quoted('', [expectedExcerpt], BODY_FENCE),
+      '',
+      'Full text: hn_get_thread with itemId 77777',
+      '',
+      '> match — terms: indented',
+    ]);
+  });
+
+  it('renders comment 9999897 end-to-end with clean paragraph separation, centered excerpt, and separated pointer', async () => {
+    const raw9999897 =
+      'SEEKING WORK - Portland, OR or Remote<p>I&#x27;m a polygot, full-stack developer with 15 years experience. My specialties are Rails, Postgres, Chef, and Ember, although I&#x27;ve also done some iOS and Python Machine Learning&#x2F;Statistics projects. I am reliable, easy to work with, quick to turn things around, and a good communicator. I can work solo or on a team, either as lead or a team member. I value client satisfaction as highly as technical excellence.<p>You can see some of my recent work here:<p><a href="http:&#x2F;&#x2F;illuminatedcomputing.com&#x2F;portfolio" rel="nofollow">http:&#x2F;&#x2F;illuminatedcomputing.com&#x2F;portfolio</a>';
+    const hl9999897 =
+      'SEEKING WORK - Portland, OR or Remote<p>I\'m a polygot, full-stack developer with 15 years experience. My specialties are Rails, <em>Postgres</em>, Chef, and Ember, although I\'ve also done some iOS and Python Machine Learning/Statistics projects. I am reliable, easy to work with, quick to turn things around, and a good communicator. I can work solo or on a team, either as lead or a team member. I value client satisfaction as highly as technical excellence.<p>You can see some of my recent work here:<p><a href="http://illuminatedcomputing.com/portfolio" rel="nofollow">http://illuminatedcomputing.com/portfolio</a>';
+
+    serveSearch([
+      {
+        objectID: '9999897',
+        author: 'pjungwir',
+        created_at: '2015-08-03T21:18:57Z',
+        updated_at: '2023-09-07T03:22:05Z',
+        story_id: 9996334,
+        parent_id: 9996334,
+        story_title: 'Ask HN: Freelancer? Seeking freelancer? (August 2015)',
+        _tags: ['comment', 'author_pjungwir', 'story_9996334'],
+        comment_text: raw9999897,
+        _highlightResult: {
+          comment_text: {
+            matchLevel: 'full',
+            matchedWords: ['postgres'],
+            value: hl9999897,
+          },
+        },
+      },
+    ]);
+
+    const { sc, text } = await call(searchHn, {
+      query: 'postgres',
+      tags: 'comment',
+      view: 'excerpt',
+    });
+
+    const expectedExcerpt =
+      "…a polygot, full-stack developer with 15 years experience. My specialties are Rails, Postgres, Chef, and Ember, although I've also done some iOS and Python Machine…";
+    expect(sc.hits[0].excerpt).toBe(expectedExcerpt);
+    expect(text.split('\n').slice(2)).toEqual([
+      '### Comment on "Ask HN: Freelancer? Seeking freelancer? (August 2015)" (story id:9996334)',
+      'id:9999897 | type:comment | parent:9996334 | pjungwir | 0 replies | 2015-08-03T21:18:57Z | indexed:2023-09-07T03:22:05Z',
+      ...quoted('', [expectedExcerpt]),
+      '',
+      'Full text: hn_get_thread with itemId 9999897',
+      '',
+      '> match — terms: postgres',
     ]);
   });
 });

@@ -136,6 +136,7 @@ describe('getStories', () => {
         score: 100,
         by: 'testuser',
         time: 1700000000,
+        createdAt: '2023-11-14T22:13:20Z',
         descendants: 42,
       });
       expect(result.stories[0]).not.toHaveProperty('text');
@@ -352,6 +353,7 @@ describe('getStories', () => {
       expect(story).not.toHaveProperty('score');
       expect(story).not.toHaveProperty('by');
       expect(story).not.toHaveProperty('time');
+      expect(story).not.toHaveProperty('createdAt');
       expect(story).not.toHaveProperty('descendants');
       expect(story).not.toHaveProperty('text');
 
@@ -402,6 +404,7 @@ describe('getStories', () => {
             score: 200,
             by: 'author',
             time: 1700000000,
+            createdAt: '2023-11-14T22:13:20Z',
             descendants: 55,
             type: 'story',
           },
@@ -413,7 +416,9 @@ describe('getStories', () => {
       const text = firstText(blocks);
       expect(text).toContain('## top stories');
       expect(text).toContain('[1] Test Story (example.com)');
-      expect(text).toContain('200 pts | by author | 55 comments');
+      expect(text).toContain(
+        '200 pts | by author | 55 comments | 2023-11-14T22:13:20Z (t:1700000000)',
+      );
       expect(text).toContain('id:1');
       expect(text).toContain('\n[link](<https://example.com>)');
     });
@@ -428,6 +433,7 @@ describe('getStories', () => {
             score: 50,
             by: 'curious',
             time: 1700000000,
+            createdAt: '2023-11-14T22:13:20Z',
             descendants: 20,
             type: 'story',
           },
@@ -450,6 +456,7 @@ describe('getStories', () => {
             score: 10,
             by: 'employer',
             time: 1700000000,
+            createdAt: '2023-11-14T22:13:20Z',
             type: 'job',
           },
         ],
@@ -473,6 +480,7 @@ describe('getStories', () => {
             score: 75,
             by: 'curious',
             time: 1700000000,
+            createdAt: '2023-11-14T22:13:20Z',
             descendants: 30,
             type: 'story',
           },
@@ -521,7 +529,18 @@ describe('getStories — security and edge cases', () => {
 
   it('output schema validates correctly on non-empty result', () => {
     const result = {
-      stories: [{ rank: 1, id: 1, type: 'story', title: 'Test', score: 10, by: 'alice', time: 1 }],
+      stories: [
+        {
+          rank: 1,
+          id: 1,
+          type: 'story',
+          title: 'Test',
+          score: 10,
+          by: 'alice',
+          time: 1,
+          createdAt: '1970-01-01T00:00:01Z',
+        },
+      ],
       feed: 'top',
     };
     expect(() => getStories.output.parse(result)).not.toThrow();
@@ -877,7 +896,7 @@ describe('getStories — count above the per-call cap', () => {
         id: ids[0]!,
         error: rateLimited('throttled', {
           reason: 'upstream_rate_limited',
-          retryAfter: '7',
+          retryAfter: 7,
         }),
       },
       ...slotsOf([makeItem({ id: ids[1]!, dead: true })]),
@@ -1151,8 +1170,9 @@ describe('getStories — partial item failures', () => {
     expect(requested().filter((p) => p.startsWith('/item/'))).toHaveLength(3);
     expect(result.isError).toBe(true);
     expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
-    expect(error.data).toMatchObject({ reason: 'upstream_rate_limited', retryAfter: '120' });
+    expect(error.data).toMatchObject({ reason: 'upstream_rate_limited', retryAfter: 120 });
     expect(contentText(result)).toContain('retry after 120 seconds');
+    expect(contentText(result)).toMatch(/retry after 120 s\b/);
   });
 
   it('reports the slots a rate limit skipped as failed alongside the stories that loaded', async () => {
@@ -1661,7 +1681,7 @@ describe('getStories — the per-call time budget', () => {
     const error = wireError(result);
 
     expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
-    expect(error.data).toMatchObject({ reason: 'upstream_rate_limited', retryAfter: '120' });
+    expect(error.data).toMatchObject({ reason: 'upstream_rate_limited', retryAfter: 120 });
   });
 
   it('declares retry_deadline_exceeded for a feed fetch whose Retry-After wait runs past the budget', async () => {
@@ -1865,5 +1885,134 @@ describe('hn_get_stories — HTTP 408 classification (#93)', () => {
     expect(getStories.errors?.find((e) => e.reason === 'upstream_unavailable')?.when).toBe(
       'The HN API answered with HTTP 408 or a 5xx status.',
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #99 — createdAt (ISO 8601 UTC) beside Unix time
+// ---------------------------------------------------------------------------
+
+describe('hn_get_stories — createdAt ISO 8601 timestamps (#99)', () => {
+  beforeEach(() => {
+    vi.mocked(getHnService).mockReturnValue(new HnService(4));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('emits whole-second ISO 8601 UTC createdAt beside time across story, job, epoch 0, fractional, and sparse items with zero extra requests', async () => {
+    const { requested } = stubHnApi({
+      '/topstories.json': [51070875, 51060154, 9001, 9002, 9003],
+      '/item/51070875.json': {
+        by: 'gotelemetry',
+        descendants: 2,
+        id: 51070875,
+        kids: [51071032],
+        score: 11,
+        time: 1798351077,
+        title: 'Why we still use SVG after moving our charts to Canvas',
+        type: 'story',
+        url: 'https://www.groundcover.com/blog/migrating-our-chart-library-from-svg-to-canvas-again',
+      },
+      '/item/51060154.json': {
+        by: 'ukd1',
+        id: 51060154,
+        score: 1,
+        time: 1798286409,
+        title: '9 Mothers (YC P26) Is Hiring in Austin, TX',
+        type: 'job',
+        url: 'https://9mothers.com/careers',
+      },
+      '/item/9001.json': {
+        id: 9001,
+        type: 'story',
+        title: 'Epoch story',
+        by: 'early',
+        score: 1,
+        time: 0,
+      },
+      '/item/9002.json': {
+        id: 9002,
+        type: 'story',
+        title: 'Fractional time story',
+        by: 'frac',
+        score: 1,
+        time: 1798351077.75,
+      },
+      '/item/9003.json': {
+        id: 9003,
+        type: 'story',
+        title: 'Timeless story',
+      },
+    });
+
+    const result = await runToolContract(getStories, { feed: 'top', count: 5 } as never, {
+      context: { errors: getStories.errors },
+    });
+
+    expect(result.isError).toBeFalsy();
+    /** 1 feed request + 5 item requests — zero extra upstream requests. */
+    expect(requested()).toHaveLength(6);
+
+    const sc = result.structuredContent as {
+      stories: Array<{ id: number; time?: number; createdAt?: string }>;
+    };
+    expect(sc.stories.map((s) => [s.id, s.time, s.createdAt])).toEqual([
+      [51070875, 1798351077, '2026-12-27T05:57:57Z'],
+      [51060154, 1798286409, '2026-12-26T12:00:09Z'],
+      [9001, 0, '1970-01-01T00:00:00Z'],
+      [9002, 1798351077.75, '2026-12-27T05:57:57Z'],
+      [9003, undefined, undefined],
+    ]);
+    expect(sc.stories[4]).not.toHaveProperty('time');
+    expect(sc.stories[4]).not.toHaveProperty('createdAt');
+
+    const text = result.content
+      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n');
+    expect(text).toContain('2026-12-27T05:57:57Z (t:1798351077)');
+    expect(text).toContain('2026-12-26T12:00:09Z (t:1798286409)');
+    expect(text).toContain('1970-01-01T00:00:00Z (t:0)');
+    expect(text).toContain('2026-12-27T05:57:57Z (t:1798351077.75)');
+    expect(text).toContain('[5] Timeless story\nid:9003 | story');
+    expect(text).not.toMatch(/id:9003 \| story \|/);
+  });
+
+  it('format() renders createdAt directly from output and guards createdAt and time independently', () => {
+    const blocks = getStories.format!({
+      feed: 'top',
+      stories: [
+        {
+          rank: 1,
+          id: 1,
+          type: 'story',
+          title: 'Parity sentinel',
+          time: 900000001,
+          createdAt: 'MCPPARITY1Z',
+        },
+        {
+          rank: 2,
+          id: 2,
+          type: 'story',
+          title: 'CreatedAt only',
+          createdAt: '2026-12-27T05:57:57Z',
+        },
+        {
+          rank: 3,
+          id: 3,
+          type: 'story',
+          title: 'Zero time only',
+          time: 0,
+        },
+      ],
+    });
+
+    const text = firstText(blocks);
+    expect(text).toContain('id:1 | story | MCPPARITY1Z (t:900000001)');
+    expect(text).toContain('id:2 | story | 2026-12-27T05:57:57Z');
+    expect(text).not.toContain('id:2 | story | 2026-12-27T05:57:57Z (t:');
+    expect(text).toContain('id:3 | story | (t:0)');
   });
 });

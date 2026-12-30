@@ -127,6 +127,7 @@ describe('hn_get_user handler', () => {
       id: 'testuser',
       karma: 500,
       created: 1600000000,
+      createdAt: '2020-09-13T12:26:40Z',
       about: '<p>Hello world</p>',
       totalSubmissions: 3,
     });
@@ -659,7 +660,7 @@ describe('hn_get_user — submissionCount above the per-call cap', () => {
       {
         kind: 'failed',
         id: ids[0]!,
-        error: rateLimited('throttled', { reason: 'upstream_rate_limited', retryAfter: '7' }),
+        error: rateLimited('throttled', { reason: 'upstream_rate_limited', retryAfter: 7 }),
       },
       { kind: 'absent', id: ids[1]! },
       ...slotsOf(
@@ -759,36 +760,61 @@ describe('hn_get_user — submissionCount above the per-call cap', () => {
 describe('hn_get_user format', () => {
   it('renders id, karma, and join date', () => {
     const blocks = getUser.format!({
-      user: { id: 'pg', karma: 1000, created: 1600000000, totalSubmissions: 0 },
+      user: {
+        id: 'pg',
+        karma: 1000,
+        created: 1600000000,
+        createdAt: '2020-09-13T12:26:40Z',
+        totalSubmissions: 0,
+      },
     });
 
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('## pg');
     expect(text).toContain('**Karma:** 1000');
-    expect(text).toContain('**Joined:** Sep 2020 (t:1600000000)');
+    expect(text).toContain('**Joined:** 2020-09-13T12:26:40Z (t:1600000000)');
     expect(text).toContain('**Total submissions:** 0');
   });
 
   it.each([
-    ['America/Los_Angeles', '2023-11-01T02:00:00Z', 9, 'Nov 2023 (t:1698804000)'],
-    ['Pacific/Auckland', '2023-12-31T20:00:00Z', 0, 'Dec 2023 (t:1704052800)'],
-    ['UTC', '2023-11-01T02:00:00Z', 10, 'Nov 2023 (t:1698804000)'],
-  ])('renders the join month in UTC on a host in %s', (zone, joined, hostMonth, expected) => {
-    vi.stubEnv('TZ', zone);
-    try {
-      const at = new Date(joined);
-      /** The host's own month, so a runtime that ignored the zone change fails here. */
-      expect(at.getMonth()).toBe(hostMonth);
+    ['America/Los_Angeles', '2023-11-01T02:00:00Z', 9, 1698804000],
+    ['Pacific/Auckland', '2023-12-31T20:00:00Z', 0, 1704052800],
+    ['UTC', '2023-11-01T02:00:00Z', 10, 1698804000],
+  ])(
+    'emits and formats UTC createdAt across handler and format() on a host in %s',
+    async (zone, joined, hostMonth, unix) => {
+      vi.stubEnv('TZ', zone);
+      try {
+        const at = new Date(joined);
+        /** The host's own month, so a runtime that ignored the zone change fails here. */
+        expect(at.getMonth()).toBe(hostMonth);
 
-      const blocks = getUser.format!({
-        user: { id: 'pg', karma: 1, created: at.getTime() / 1000, totalSubmissions: 0 },
-      });
+        mockFetchUser.mockResolvedValue({ id: 'pg', karma: 1, created: unix, submitted: [42] });
+        mockFetchItems.mockResolvedValue(
+          slotsOf([{ id: 42, type: 'story', by: 'pg', title: 'S', time: unix }]),
+        );
 
-      expect((blocks[0] as { text: string }).text).toContain(`**Joined:** ${expected} |`);
-    } finally {
-      vi.unstubAllEnvs();
-    }
-  });
+        const result = await runToolContract(
+          getUser,
+          { username: 'pg', includeSubmissions: true } as never,
+          { context: { errors: getUser.errors } },
+        );
+
+        const sc = result.structuredContent as {
+          user: { createdAt: string };
+          submissions: Array<{ createdAt: string }>;
+        };
+        expect(sc.user.createdAt).toBe(joined);
+        expect(sc.submissions[0]?.createdAt).toBe(joined);
+
+        const text = (result.content[0] as { text: string }).text;
+        expect(text).toContain(`**Joined:** ${joined} (t:${unix}) |`);
+        expect(text).toContain(`| ${joined} (t:${unix})`);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
 
   it('includes about text when present', () => {
     const blocks = getUser.format!({
@@ -796,6 +822,7 @@ describe('hn_get_user format', () => {
         id: 'pg',
         karma: 1000,
         created: 1600000000,
+        createdAt: '2020-09-13T12:26:40Z',
         about: 'Essay writer',
         totalSubmissions: 0,
       },
@@ -807,7 +834,13 @@ describe('hn_get_user format', () => {
 
   it('renders numbered submissions list', () => {
     const blocks = getUser.format!({
-      user: { id: 'pg', karma: 1000, created: 1600000000, totalSubmissions: 2 },
+      user: {
+        id: 'pg',
+        karma: 1000,
+        created: 1600000000,
+        createdAt: '2020-09-13T12:26:40Z',
+        totalSubmissions: 2,
+      },
       submissions: [
         { id: 1, type: 'story', title: 'First Post', score: 42, descendants: 10, childCount: 3 },
         { id: 2, type: 'comment', childCount: 0 },
@@ -832,7 +865,13 @@ describe('hn_get_user format', () => {
     },
   ])('always renders the item type exactly once ($label)', ({ submission }) => {
     const blocks = getUser.format!({
-      user: { id: 'pg', karma: 1, created: 1600000000, totalSubmissions: 1 },
+      user: {
+        id: 'pg',
+        karma: 1,
+        created: 1600000000,
+        createdAt: '2020-09-13T12:26:40Z',
+        totalSubmissions: 1,
+      },
       submissions: [submission],
     });
     const text = (blocks[0] as { text: string }).text;
@@ -969,7 +1008,13 @@ describe('hn_get_user — security and edge cases', () => {
 
   it('format() renders url and text for story submissions', () => {
     const blocks = getUser.format!({
-      user: { id: 'alice', karma: 500, created: 1600000000, totalSubmissions: 1 },
+      user: {
+        id: 'alice',
+        karma: 500,
+        created: 1600000000,
+        createdAt: '2020-09-13T12:26:40Z',
+        totalSubmissions: 1,
+      },
       submissions: [
         {
           id: 1,
@@ -978,6 +1023,7 @@ describe('hn_get_user — security and edge cases', () => {
           url: 'https://example.com/article',
           score: 42,
           time: 1600001000,
+          createdAt: '2020-09-13T12:43:20Z',
           childCount: 0,
         },
       ],
@@ -988,7 +1034,13 @@ describe('hn_get_user — security and edge cases', () => {
 
   it('format() renders body text for Ask HN submissions', () => {
     const blocks = getUser.format!({
-      user: { id: 'alice', karma: 500, created: 1600000000, totalSubmissions: 1 },
+      user: {
+        id: 'alice',
+        karma: 500,
+        created: 1600000000,
+        createdAt: '2020-09-13T12:26:40Z',
+        totalSubmissions: 1,
+      },
       submissions: [
         {
           id: 2,
@@ -997,6 +1049,7 @@ describe('hn_get_user — security and edge cases', () => {
           text: 'Looking for recommendations.',
           score: 10,
           time: 1600001000,
+          createdAt: '2020-09-13T12:43:20Z',
           childCount: 0,
         },
       ],
@@ -1007,7 +1060,13 @@ describe('hn_get_user — security and edge cases', () => {
 
   it('format() omits submissions section when submissions array is empty', () => {
     const blocks = getUser.format!({
-      user: { id: 'alice', karma: 500, created: 1600000000, totalSubmissions: 0 },
+      user: {
+        id: 'alice',
+        karma: 500,
+        created: 1600000000,
+        createdAt: '2020-09-13T12:26:40Z',
+        totalSubmissions: 0,
+      },
       submissions: [],
     });
     const text = (blocks[0] as { text: string }).text;
@@ -1017,19 +1076,40 @@ describe('hn_get_user — security and edge cases', () => {
   it('format() renders a join date for the epoch', () => {
     /** Created at Unix 0 (1970-01-01) must not crash the date formatter. */
     const blocks = getUser.format!({
-      user: { id: 'ancient', karma: 1, created: 0, totalSubmissions: 0 },
+      user: {
+        id: 'ancient',
+        karma: 1,
+        created: 0,
+        createdAt: '1970-01-01T00:00:00Z',
+        totalSubmissions: 0,
+      },
     });
     expect(blocks).toHaveLength(1);
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('ancient');
+    expect(text).toContain('**Joined:** 1970-01-01T00:00:00Z (t:0)');
   });
 
   it('output schema accepts optional submissions', () => {
-    const withoutSubmissions = { user: { id: 'u', karma: 1, created: 1, totalSubmissions: 0 } };
+    const withoutSubmissions = {
+      user: {
+        id: 'u',
+        karma: 1,
+        created: 1,
+        createdAt: '1970-01-01T00:00:01Z',
+        totalSubmissions: 0,
+      },
+    };
     expect(() => getUser.output.parse(withoutSubmissions)).not.toThrow();
 
     const withSubmissions = {
-      user: { id: 'u', karma: 1, created: 1, totalSubmissions: 1 },
+      user: {
+        id: 'u',
+        karma: 1,
+        created: 1,
+        createdAt: '1970-01-01T00:00:01Z',
+        totalSubmissions: 1,
+      },
       submissions: [{ id: 1, type: 'story', childCount: 0 }],
     };
     expect(() => getUser.output.parse(withSubmissions)).not.toThrow();
@@ -1425,8 +1505,9 @@ describe('hn_get_user — partial submission failures', () => {
 
     expect(result.isError).toBe(true);
     expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
-    expect(error.data).toMatchObject({ reason: 'upstream_rate_limited', retryAfter: '120' });
+    expect(error.data).toMatchObject({ reason: 'upstream_rate_limited', retryAfter: 120 });
     expect(contentText(result)).toContain('retry after 120 seconds');
+    expect(contentText(result)).toMatch(/retry after 120 s\b/);
   });
 
   it('carries no failure field or failure notice when every submission loaded', async () => {
@@ -1878,6 +1959,7 @@ describe('hn_get_user — whole submission text at every submissionCount', () =>
           parent: 9,
           text: heavyBody(s.id),
           time: 1600000000,
+          createdAt: '2020-09-13T12:26:40Z',
           childCount: 0,
         });
         expect(text).toContain(`\n${quoteBody(heavyBody(s.id), '  ')}\n`);
@@ -1894,7 +1976,15 @@ describe('hn_get_user — whole submission text at every submissionCount', () =>
     const { sc, text } = surfaces(await callUser());
 
     expect(sc.submissions).toStrictEqual([
-      { id: 5, type: 'comment', parent: 9, text: huge, time: 1600000000, childCount: 0 },
+      {
+        id: 5,
+        type: 'comment',
+        parent: 9,
+        text: huge,
+        time: 1600000000,
+        createdAt: '2020-09-13T12:26:40Z',
+        childCount: 0,
+      },
     ]);
     expect(sc).not.toHaveProperty('notice');
     expect(sc).not.toHaveProperty('truncated');
@@ -1958,6 +2048,7 @@ describe('hn_get_user — whole submission text at every submissionCount', () =>
       'text',
       'score',
       'time',
+      'createdAt',
       'descendants',
       'childCount',
     ]);
@@ -2169,31 +2260,37 @@ describe('hn_get_user — submission childCount (#94)', () => {
       .map((b) => b.text)
       .join('\n');
     expect(text).toContain(
-      '- **Story with replies** — id:50467087 | story | 100 pts | 3492 comments | 3 replies | 2026-11-12 (t:1794524524)',
+      '- **Story with replies** — id:50467087 | story | 100 pts | 3492 comments | 3 replies | 2026-11-12T23:02:04Z (t:1794524524)',
     );
     expect(text).toContain(
-      '- **Poll with parts and kids** — id:3746692 | poll | 50 pts | 570 comments | 2 replies | 2012-03-23 (t:1332532969)',
+      '- **Poll with parts and kids** — id:3746692 | poll | 50 pts | 570 comments | 2 replies | 2012-03-23T20:02:49Z (t:1332532969)',
     );
     expect(text).toContain(
-      '- **[comment]** — id:50475661 | parent:50470488 | 2 replies | 2026-11-12 (t:1794524524)',
+      '- **[comment]** — id:50475661 | parent:50470488 | 2 replies | 2026-11-12T23:02:04Z (t:1794524524)',
     );
     expect(text).toContain(
-      '- **[comment]** — id:9999999 | parent:9999826 | 1 replies | 2015-08-03 (t:1438620000)',
+      '- **[comment]** — id:9999999 | parent:9999826 | 1 replies | 2015-08-03T16:40:00Z (t:1438620000)',
     );
     expect(text).toContain(
-      '- **[comment]** — id:50483709 | parent:50482252 | 0 replies | 2026-11-13 (t:1794578892)',
+      '- **[comment]** — id:50483709 | parent:50482252 | 0 replies | 2026-11-13T14:08:12Z (t:1794578892)',
     );
     expect(text).toContain(
-      '- **Hiring SWE** — id:49524704 | job | 1 pts | 0 replies | 2026-09-01 (t:1788282014)',
+      '- **Hiring SWE** — id:49524704 | job | 1 pts | 0 replies | 2026-09-01T17:00:14Z (t:1788282014)',
     );
     expect(text).toContain(
-      '- **[pollopt]** — id:3746693 | poll:3746692 | 12 pts | 0 replies | 2012-03-23 (t:1332532970)',
+      '- **[pollopt]** — id:3746693 | poll:3746692 | 12 pts | 0 replies | 2012-03-23T20:02:50Z (t:1332532970)',
     );
   });
 
   it('requires childCount on submission output schema and excludes poll parts when kids is absent', async () => {
     const missing = getUser.output.safeParse({
-      user: { id: 'u', karma: 1, created: 1, totalSubmissions: 1 },
+      user: {
+        id: 'u',
+        karma: 1,
+        created: 1,
+        createdAt: '1970-01-01T00:00:01Z',
+        totalSubmissions: 1,
+      },
       submissions: [{ id: 1, type: 'comment' }],
     });
     expect(missing.success).toBe(false);
@@ -2209,5 +2306,218 @@ describe('hn_get_user — submission childCount (#94)', () => {
     );
     const sc = result.structuredContent as { submissions: Array<{ childCount: number }> };
     expect(sc.submissions[0]?.childCount).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #99 — createdAt (ISO 8601 UTC) beside created / time & time: 0 handling
+// ---------------------------------------------------------------------------
+
+describe('hn_get_user — createdAt ISO 8601 timestamps (#99)', () => {
+  beforeEach(() => {
+    vi.mocked(getHnService).mockReturnValue(new HnService(4));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it('emits required user.createdAt and optional submissions[].createdAt across live shapes, epoch 0, fractional, and sparse items with zero extra requests', async () => {
+    const { requested } = stubHnApi({
+      '/user/tptacek.json': {
+        id: 'tptacek',
+        karma: 368412,
+        created: 1193928763,
+        submitted: [51108177, 51060154, 9101, 9102, 9103],
+      },
+      '/item/51108177.json': {
+        by: 'tptacek',
+        id: 51108177,
+        parent: 51107749,
+        text: '(Which is exactly why TLS 1.2 doesn&#x27;t do a hash cascade anymore.)',
+        time: 1798570816,
+        type: 'comment',
+      },
+      '/item/51060154.json': {
+        by: 'tptacek',
+        id: 51060154,
+        score: 1,
+        time: 1798286409,
+        title: '9 Mothers (YC P26) Is Hiring in Austin, TX',
+        type: 'job',
+        url: 'https://9mothers.com/careers',
+      },
+      '/item/9101.json': {
+        id: 9101,
+        type: 'comment',
+        by: 'tptacek',
+        parent: 1,
+        text: 'Epoch comment',
+        time: 0,
+      },
+      '/item/9102.json': {
+        id: 9102,
+        type: 'story',
+        by: 'tptacek',
+        title: 'Fractional submission',
+        time: 1798570816.8,
+      },
+      '/item/9103.json': {
+        id: 9103,
+        type: 'comment',
+        by: 'tptacek',
+        parent: 2,
+        text: 'Timeless comment',
+      },
+    });
+
+    const result = await runToolContract(
+      getUser,
+      { username: 'tptacek', includeSubmissions: true, submissionCount: 5 } as never,
+      { context: { errors: getUser.errors } },
+    );
+
+    expect(result.isError).toBeFalsy();
+    /** 1 user + 5 submissions — zero extra upstream requests. */
+    expect(requested()).toHaveLength(6);
+
+    const sc = result.structuredContent as {
+      user: { created: number; createdAt?: string };
+      submissions: Array<{ id: number; time?: number; createdAt?: string }>;
+    };
+    expect(sc.user.created).toBe(1193928763);
+    expect(sc.user.createdAt).toBe('2007-11-01T14:52:43Z');
+    expect(sc.submissions.map((s) => [s.id, s.time, s.createdAt])).toEqual([
+      [51108177, 1798570816, '2026-12-29T19:00:16Z'],
+      [51060154, 1798286409, '2026-12-26T12:00:09Z'],
+      [9101, 0, '1970-01-01T00:00:00Z'],
+      [9102, 1798570816.8, '2026-12-29T19:00:16Z'],
+      [9103, undefined, undefined],
+    ]);
+    expect(sc.submissions[4]).not.toHaveProperty('time');
+    expect(sc.submissions[4]).not.toHaveProperty('createdAt');
+
+    const text = result.content
+      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n');
+    expect(text).toContain('**Joined:** 2007-11-01T14:52:43Z (t:1193928763) |');
+    expect(text).toContain('2026-12-29T19:00:16Z (t:1798570816)');
+    expect(text).toContain('2026-12-26T12:00:09Z (t:1798286409)');
+    expect(text).toContain('id:9101 | parent:1 | 0 replies | 1970-01-01T00:00:00Z (t:0)');
+    expect(text).toContain('2026-12-29T19:00:16Z (t:1798570816.8)');
+    expect(text).toContain('- **[comment]** — id:9103 | parent:2 | 0 replies\n');
+  });
+
+  it('requires user.createdAt on output schema and emits 1970-01-01T00:00:00Z (t:0) when user.created is 0', async () => {
+    const missing = getUser.output.safeParse({
+      user: { id: 'u', karma: 1, created: 1, totalSubmissions: 0 },
+    });
+    expect(missing.success).toBe(false);
+
+    stubHnApi({
+      '/user/ancient.json': { id: 'ancient', karma: 1, created: 0 },
+    });
+    const result = await runToolContract(getUser, { username: 'ancient' } as never, {
+      context: { errors: getUser.errors },
+    });
+    expect(result.isError).toBeFalsy();
+    const sc = result.structuredContent as { user: { created: number; createdAt?: string } };
+    expect(sc.user.created).toBe(0);
+    expect(sc.user.createdAt).toBe('1970-01-01T00:00:00Z');
+    const text = result.content
+      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n');
+    expect(text).toContain('**Joined:** 1970-01-01T00:00:00Z (t:0) |');
+  });
+
+  it('format() renders createdAt directly and guards submission createdAt and time independently', () => {
+    const blocks = getUser.format!({
+      user: {
+        id: 'pg',
+        karma: 1,
+        created: 900000001,
+        createdAt: 'MCPPARITY1Z',
+        totalSubmissions: 3,
+      },
+      submissions: [
+        {
+          id: 1,
+          type: 'story',
+          title: 'Parity submission',
+          time: 900000002,
+          createdAt: 'MCPPARITY2Z',
+          childCount: 0,
+        },
+        {
+          id: 2,
+          type: 'comment',
+          createdAt: '2026-12-29T19:00:16Z',
+          childCount: 0,
+        },
+        {
+          id: 3,
+          type: 'comment',
+          time: 0,
+          childCount: 0,
+        },
+      ],
+    });
+    const text = (blocks[0] as { text: string }).text;
+    expect(text).toContain('**Joined:** MCPPARITY1Z (t:900000001) |');
+    expect(text).toContain('id:1 | story | 0 replies | MCPPARITY2Z (t:900000002)');
+    expect(text).toContain('id:2 | 0 replies | 2026-12-29T19:00:16Z\n');
+    expect(text).toContain('id:3 | 0 replies | (t:0)');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #100 — hn_get_user description & submissions[].parent guidance
+// ---------------------------------------------------------------------------
+
+describe('hn_get_user — description guidance (#100)', () => {
+  it('preserves profile details while noting mixed-type newest-first submissions and pointing to hn_search_content', () => {
+    const desc = getUser.description;
+
+    /** Single cohesive paragraph, no newlines or bullets. */
+    expect(desc).not.toContain('\n');
+    expect(desc).not.toMatch(/^\s*[-*]/m);
+
+    /** Preserved existing capabilities. */
+    expect(desc).toContain(
+      'Get an HN user profile with karma, about, and optionally their most recent submissions resolved into full items.',
+    );
+
+    /** Added #100 guidance. */
+    expect(desc).toMatch(/mix item types.*newest first/i);
+    expect(desc).toMatch(/no topic/i);
+    expect(desc).toContain('hn_search_content');
+    expect(desc).toContain('author');
+    expect(desc).toContain('query');
+    expect(desc).toContain('{"author":"tptacek","tags":"comment","sort":"date"}');
+    expect(desc).toMatch(/search index can lag HN/i);
+  });
+
+  it('distinguishes submissions[].parent from discussion root and points to hn_search_content for story context', () => {
+    const output = z.toJSONSchema(getUser.output) as unknown as {
+      properties: {
+        submissions: { items: { properties: Record<string, { description?: string }> } };
+      };
+    };
+    const parentDesc = output.properties.submissions.items.properties.parent?.description ?? '';
+
+    expect(parentDesc).not.toContain('\n');
+    expect(parentDesc).toContain('hn_get_thread');
+    expect(parentDesc).toMatch(/immediate parent/i);
+    expect(parentDesc).toMatch(/discussion root/i);
+    expect(parentDesc).toContain('hn_search_content');
+    expect(parentDesc).toContain('author');
+    expect(parentDesc).toMatch(/tags\s+"comment"/);
+    expect(parentDesc).toContain('storyId');
+    expect(parentDesc).toContain('storyTitle');
+    expect(parentDesc).toContain('storyUrl');
+    expect(parentDesc).toMatch(/when available/i);
   });
 });

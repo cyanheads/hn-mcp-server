@@ -13,6 +13,7 @@ import {
   CALL_BUDGET_MS,
   decodeHtmlEntities,
   getHnService,
+  isoSeconds,
   normalizeUrl,
   omittedSentence,
   rateLimitSentence,
@@ -30,6 +31,11 @@ const userOutput = z.object({
       id: z.string().describe('Username.'),
       karma: z.number().describe('Karma score.'),
       created: z.number().describe('Account creation time (Unix timestamp).'),
+      createdAt: z
+        .string()
+        .describe(
+          'Account creation time (ISO 8601 UTC, YYYY-MM-DDTHH:mm:ssZ), derived from created.',
+        ),
       about: z
         .string()
         .optional()
@@ -49,7 +55,7 @@ const userOutput = z.object({
             .number()
             .optional()
             .describe(
-              'For a comment, the ID of the story or comment it replied to — pass it to hn_get_thread for the context.',
+              'For a comment, the ID of the immediate parent (story or comment) it replied to, not necessarily the discussion root — pass it to hn_get_thread for the context. To get the discussion root\'s storyId, storyTitle, and storyUrl (when available) across a user\'s indexed comments, use hn_search_content with author and tags "comment".',
             ),
           poll: z.number().optional().describe('For a poll option, the ID of its poll.'),
           title: z.string().optional().describe('Title (stories/jobs/polls).'),
@@ -62,6 +68,12 @@ const userOutput = z.object({
             ),
           score: z.number().optional().describe('Score/upvotes.'),
           time: z.number().optional().describe('Unix timestamp.'),
+          createdAt: z
+            .string()
+            .optional()
+            .describe(
+              'Creation time (ISO 8601 UTC, YYYY-MM-DDTHH:mm:ssZ), derived from time. Absent when time is absent.',
+            ),
           descendants: z
             .number()
             .optional()
@@ -87,11 +99,7 @@ type Submission = NonNullable<UserOutput['submissions']>[number];
 
 function formatUser(result: UserOutput) {
   const { user } = result;
-  const joined = `${new Date(user.created * 1000).toLocaleDateString('en-US', {
-    month: 'short',
-    timeZone: 'UTC',
-    year: 'numeric',
-  })} (t:${user.created})`;
+  const joined = `${user.createdAt} (t:${user.created})`;
   const lines: string[] = [
     `## ${escapeInline(user.id)}`,
     `**Karma:** ${user.karma} | **Joined:** ${joined} | **Total submissions:** ${user.totalSubmissions}`,
@@ -103,9 +111,7 @@ function formatUser(result: UserOutput) {
     lines.push('\n### Submissions');
     for (const [i, s] of result.submissions.entries()) {
       const title = s.title ? escapeInline(s.title) : `[${s.type}]`;
-      const date = s.time
-        ? `${new Date(s.time * 1000).toISOString().slice(0, 10)} (t:${s.time})`
-        : '';
+      const date = [s.createdAt, s.time != null ? `(t:${s.time})` : null].filter(Boolean).join(' ');
       const meta = [
         `id:${s.id}`,
         s.parent != null ? `parent:${s.parent}` : null,
@@ -131,7 +137,7 @@ function formatUser(result: UserOutput) {
 
 export const getUser = tool('hn_get_user', {
   description:
-    'Get an HN user profile with karma, about, and optionally their most recent submissions resolved into full items.',
+    'Get an HN user profile with karma, about, and optionally their most recent submissions resolved into full items. Submissions mix item types newest first with no topic or type filter. Use hn_search_content with author and query to find a user\'s posts on a topic, or with author, tags "comment", and sort "date" (for example {"author":"tptacek","tags":"comment","sort":"date"}) for recent indexed comments. The search index can lag HN, so hn_get_user remains the source for current submissions.',
   annotations: { readOnlyHint: true },
   errors: [
     {
@@ -274,6 +280,7 @@ export const getUser = tool('hn_get_user', {
       id: user.id,
       karma: user.karma,
       created: user.created,
+      createdAt: isoSeconds(user.created),
       about: user.about ? stripHtml(user.about) : undefined,
       totalSubmissions: user.submitted?.length ?? 0,
     };
@@ -304,7 +311,7 @@ export const getUser = tool('hn_get_user', {
       url: normalizeUrl(item.url),
       text: item.text ? stripHtml(item.text) : undefined,
       score: item.score,
-      time: item.time,
+      ...(item.time != null && { time: item.time, createdAt: isoSeconds(item.time) }),
       descendants: item.descendants,
       childCount: item.kids?.length ?? 0,
     }));

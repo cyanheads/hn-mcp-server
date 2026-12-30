@@ -31,6 +31,7 @@ import {
   getHnService,
   type HnService,
   isDeadlineCut,
+  isoSeconds,
   isRateLimited,
   normalizeUrl,
   type OmittedCounts,
@@ -115,6 +116,12 @@ const ItemSchema = z
     type: z.string().describe('Item type: story | comment | job | poll | pollopt.'),
     by: z.string().optional().describe('Author username.'),
     time: z.number().optional().describe('Unix timestamp.'),
+    createdAt: z
+      .string()
+      .optional()
+      .describe(
+        'Creation time (ISO 8601 UTC, YYYY-MM-DDTHH:mm:ssZ), derived from time. Absent when time is absent.',
+      ),
     title: z.string().optional().describe('Story/job/poll title.'),
     url: z.string().optional().describe('External link URL.'),
     text: z
@@ -187,6 +194,12 @@ const CommentSchema = z
     id: z.number().describe('Comment ID.'),
     by: z.string().optional().describe('Author username.'),
     time: z.number().optional().describe('Unix timestamp.'),
+    createdAt: z
+      .string()
+      .optional()
+      .describe(
+        'Creation time (ISO 8601 UTC, YYYY-MM-DDTHH:mm:ssZ), derived from time. Absent when time is absent.',
+      ),
     text: z
       .string()
       .optional()
@@ -253,9 +266,9 @@ function renderOption(option: ThreadOption): string {
 }
 
 function renderRoot(item: ThreadItem): string {
-  const date = item.time
-    ? `${new Date(item.time * 1000).toISOString().slice(0, 10)} (t:${item.time})`
-    : '';
+  const date = [item.createdAt, item.time != null ? `(t:${item.time})` : null]
+    .filter(Boolean)
+    .join(' ');
   const meta = [
     `id:${item.id}`,
     `type:${item.type}`,
@@ -301,9 +314,7 @@ function renderComment(c: ThreadComment): string {
     `parent:${c.parentId}`,
     c.isOp ? 'isOp:true' : null,
     `${c.childCount} replies`,
-    c.time
-      ? `${new Date(c.time * 1000).toISOString().slice(0, 16).replace('T', ' ')} (t:${c.time})`
-      : null,
+    [c.createdAt, c.time != null ? `(t:${c.time})` : null].filter(Boolean).join(' '),
   ]
     .filter(Boolean)
     .join(' | ');
@@ -436,7 +447,7 @@ async function walkThread(
           comments.push({
             id: c.id,
             by: c.by,
-            time: c.time,
+            ...(c.time != null && { time: c.time, createdAt: isoSeconds(c.time) }),
             text: c.text ? stripHtml(c.text) : undefined,
             depth: level,
             parentId: entry.parentId,
@@ -663,7 +674,7 @@ const plural = (n: number, one: string, many = `${one}s`) => (n === 1 ? one : ma
 
 export const getThread = tool('hn_get_thread', {
   description:
-    'Get an item and its comment tree as a threaded discussion, with child comments resolved recursively. Use depth 0 for an item-only lookup. A long thread comes back in pages: pass the returned nextCursor as cursor to continue.',
+    'Get an item and its comment tree as a threaded discussion, with child comments resolved recursively. Use depth 0 for an item-only lookup. A long thread comes back in pages: pass the returned nextCursor as cursor to continue. To find comments matching a keyword within a discussion, use hn_search_content with storyId, tags "comment", and query — pass item.id for a story or poll, or item.storyId when resolved for a comment root — where totalHits is exact only when totalHitsExact is true. The search index can lag HN, so hn_get_thread remains the source for current replies.',
   annotations: { readOnlyHint: true },
   errors: [
     {
@@ -885,7 +896,7 @@ export const getThread = tool('hn_get_thread', {
       id: root.id,
       type: root.type,
       by: root.by,
-      time: root.time,
+      ...(root.time != null && { time: root.time, createdAt: isoSeconds(root.time) }),
       title: root.title ? decodeHtmlEntities(root.title) : undefined,
       url: normalizeUrl(root.url),
       text: root.text ? stripHtml(root.text) : undefined,
