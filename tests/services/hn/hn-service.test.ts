@@ -18,6 +18,7 @@ import {
   HnService,
   type ItemSlot,
   isDeadlineCut,
+  isoSeconds,
   normalizeUrl,
   omittedSentence,
   rateLimitSentence,
@@ -1173,7 +1174,7 @@ describe('HnService.fetchItems against a stubbed HN API', () => {
     expect(slots.every((s) => s.kind === 'failed')).toBe(true);
     expect((slots[9] as { error: McpError }).error.data).toMatchObject({
       reason: 'upstream_rate_limited',
-      retryAfter: '120',
+      retryAfter: 120,
     });
   });
 
@@ -1267,7 +1268,7 @@ describe('HnService.fetchItems against a stubbed HN API', () => {
       expect(error.data).toMatchObject({
         reason: 'upstream_rate_limited',
         status: 429,
-        retryAfter: '20',
+        retryAfter: 20,
       });
     });
 
@@ -1660,7 +1661,7 @@ describe('settlePage', () => {
     );
     const limited = new McpError(JsonRpcErrorCode.RateLimited, 'HN API returned HTTP 429.', {
       reason: 'upstream_rate_limited',
-      retryAfter: '120',
+      retryAfter: 120,
     });
     const down = new McpError(JsonRpcErrorCode.ServiceUnavailable, 'HN API returned HTTP 500.', {
       reason: 'upstream_unavailable',
@@ -1693,7 +1694,7 @@ describe('settlePage', () => {
       /** A fetch already in flight when the batch stopped can settle on a 429 of its own. */
       const limitedLater = new McpError(JsonRpcErrorCode.RateLimited, 'HN API returned HTTP 429.', {
         reason: 'upstream_rate_limited',
-        retryAfter: '30',
+        retryAfter: 30,
       });
       expect(thrownFor([hung, limited, limitedLater, limitedLater])).toBe(limited);
     });
@@ -1871,12 +1872,12 @@ describe('omittedSentence', () => {
 describe('rateLimitSentence', () => {
   const live: ItemSlot = { kind: 'item', id: 1, item: { id: 1, type: 'story' } };
   const failed = (id: number, error: unknown): ItemSlot => ({ kind: 'failed', id, error });
-  const limited = (id: number, retryAfter?: string) =>
+  const limited = (id: number, retryAfter?: unknown) =>
     failed(
       id,
       new McpError(JsonRpcErrorCode.RateLimited, 'The HN API returned HTTP 429.', {
         reason: 'upstream_rate_limited',
-        ...(retryAfter && { retryAfter }),
+        ...(retryAfter !== undefined && { retryAfter }),
       }),
     );
   const unavailable = (id: number) =>
@@ -1890,21 +1891,17 @@ describe('rateLimitSentence', () => {
     failed(id, new McpError(JsonRpcErrorCode.Timeout, 'cut', { reason: 'deadline_exceeded' }));
 
   it.each<[string, ItemSlot[], string]>([
-    ['delta-seconds', [live, limited(51, '120')], '120 seconds'],
-    [
-      'an HTTP-date',
-      [live, limited(51, 'Wed, 16 Dec 2026 07:28:00 GMT')],
-      'until Wed, 16 Dec 2026 07:28:00 GMT',
-    ],
-    [
-      'Markdown in the header, escaped',
-      [live, limited(51, '**Tue**, [x](y) _soon_')],
-      'until \\*\\*Tue\\*\\*, \\[x\\](y) \\_soon\\_',
-    ],
+    ['delta-seconds', [live, limited(51, 120)], '120 seconds'],
+    ['1 second (singular)', [live, limited(51, 1)], '1 second'],
+    ['0 seconds', [live, limited(51, 0)], '0 seconds'],
     ['no header', [live, limited(51)], 'several seconds'],
+    ['a non-numeric retryAfter', [live, limited(51, '120')], 'several seconds'],
+    ['a negative retryAfter', [live, limited(51, -5)], 'several seconds'],
+    ['NaN retryAfter', [live, limited(51, Number.NaN)], 'several seconds'],
+    ['infinite retryAfter', [live, limited(51, Number.POSITIVE_INFINITY)], 'several seconds'],
     [
       'the first of several throttled slots, in input order',
-      [unavailable(50), limited(51, '60'), budgetCut(52), limited(53, '120')],
+      [unavailable(50), limited(51, 60), budgetCut(52), limited(53, 120)],
       '60 seconds',
     ],
   ])('names the wait from %s', (_label, slots, wait) => {
@@ -1923,20 +1920,6 @@ describe('rateLimitSentence', () => {
   ])('is empty for %s', (_label, slots) => {
     expect(rateLimitSentence(slots)).toBe('');
   });
-
-  it.each([
-    ['a repeated opener with no closer', (n: number) => '['.repeat(n)],
-    ['a run of "<" with no ">"', (n: number) => '<'.repeat(n)],
-    ['a long run of digits that is not a number', (n: number) => `${'1'.repeat(n)}x`],
-    ['one long line ending in a break', (n: number) => `${'a '.repeat(n / 2)}\n`],
-    ['line breaks throughout', (n: number) => ' \r\n'.repeat(n / 3)],
-  ])(
-    'stays linear in a Retry-After of %s',
-    (_label, make) => {
-      expectLinearCpu({ make, run: (retryAfter) => rateLimitSentence([limited(1, retryAfter)]) });
-    },
-    120_000,
-  );
 });
 
 // ---------------------------------------------------------------------------
@@ -2195,6 +2178,67 @@ describe('HnService.search URL construction', () => {
     expect(on.searchParams.get('typoTolerance')).toBe('false');
     expect(on.searchParams.get('queryType')).toBe('prefixNone');
     on.searchParams.delete('typoTolerance');
+    on.searchParams.delete('queryType');
+    expect(on.toString()).toBe(off.toString());
+  });
+
+  it.each(['relevance', 'date'] as const)(
+    'sets queryType=prefixNone without disabling typoTolerance when prefixNone is true under sort=%s',
+    async (sort) => {
+      const url = await requestedUrl({
+        query: 'AT&T',
+        prefixNone: true,
+        tags: 'story',
+        sort,
+      });
+      expect(url.pathname).toBe(sort === 'date' ? '/api/v1/search_by_date' : '/api/v1/search');
+      expect(url.searchParams.get('query')).toBe('AT&T');
+      expect(url.searchParams.get('getRankingInfo')).toBe('1');
+      expect(url.searchParams.get('queryType')).toBe('prefixNone');
+      expect(url.searchParams.has('typoTolerance')).toBe(false);
+    },
+  );
+
+  it.each(['relevance', 'date'] as const)(
+    'omits queryType and typoTolerance when prefixNone is false under sort=%s',
+    async (sort) => {
+      const url = await requestedUrl({ query: 'rust', prefixNone: false, sort });
+      expect(url.searchParams.has('queryType')).toBe(false);
+      expect(url.searchParams.has('typoTolerance')).toBe(false);
+    },
+  );
+
+  it('omits queryType when query is absent even if prefixNone is set', async () => {
+    const url = await requestedUrl({ query: undefined, prefixNone: true, tags: 'story' });
+    expect(url.searchParams.has('query')).toBe(false);
+    expect(url.searchParams.has('getRankingInfo')).toBe(false);
+    expect(url.searchParams.has('queryType')).toBe(false);
+    expect(url.searchParams.has('typoTolerance')).toBe(false);
+  });
+
+  it('keeps typoTolerance=false and queryType=prefixNone when both urlAlone and prefixNone are true', async () => {
+    const url = await requestedUrl({
+      query: 'example.com/a',
+      urlAlone: true,
+      prefixNone: true,
+      sort: 'relevance',
+    });
+    expect(url.searchParams.get('typoTolerance')).toBe('false');
+    expect(url.searchParams.get('queryType')).toBe('prefixNone');
+  });
+
+  it('changes only queryType when prefixNone joins a search', async () => {
+    const base = {
+      query: 'Plan B',
+      restrictSearchableAttributes: ['title'],
+      tags: 'story',
+      sort: 'relevance',
+    } as const;
+    const off = await requestedUrl(base);
+    const on = await requestedUrl({ ...base, prefixNone: true });
+
+    expect(on.searchParams.get('queryType')).toBe('prefixNone');
+    expect(on.searchParams.has('typoTolerance')).toBe(false);
     on.searchParams.delete('queryType');
     expect(on.toString()).toBe(off.toString());
   });
@@ -2471,6 +2515,40 @@ describe('dateBoundToEpochSeconds', () => {
 });
 
 // ---------------------------------------------------------------------------
+// isoSeconds
+// ---------------------------------------------------------------------------
+
+describe('isoSeconds', () => {
+  const originalTz = process.env.TZ;
+
+  afterEach(() => {
+    if (originalTz === undefined) delete process.env.TZ;
+    else process.env.TZ = originalTz;
+  });
+
+  it.each([
+    [0, '1970-01-01T00:00:00Z'],
+    [1714896000, '2024-05-05T08:00:00Z'],
+    [1798351077, '2026-12-27T05:57:57Z'],
+    [1798351077.9, '2026-12-27T05:57:57Z'],
+    [0.999, '1970-01-01T00:00:00Z'],
+    [-0.9, '1970-01-01T00:00:00Z'],
+    [-1, '1969-12-31T23:59:59Z'],
+    [-1.9, '1969-12-31T23:59:59Z'],
+  ])('formats %d as whole-second UTC %s', (seconds, expected) => {
+    expect(isoSeconds(seconds)).toBe(expected);
+  });
+
+  it.each(['UTC', 'America/Los_Angeles', 'Asia/Kolkata'])(
+    'ignores process TZ=%s and emits UTC without fractional milliseconds',
+    (tz) => {
+      process.env.TZ = tz;
+      expect(isoSeconds(1798351077.9)).toBe('2026-12-27T05:57:57Z');
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
 // HnService — HTML-body error classification (pure logic via parseJsonBody)
 // ---------------------------------------------------------------------------
 
@@ -2631,17 +2709,17 @@ describe('HnService — upstream HTTP failures', () => {
     expect(wire).not.toContain('403 Forbidden');
   });
 
-  it.each([
-    ['delta-seconds', ' 45 ', '45', 'retry after 45 seconds'],
-    [
-      'HTTP-date',
-      'Wed, 21 Oct 2099 07:28:00 GMT',
-      'Wed, 21 Oct 2099 07:28:00 GMT',
-      'retry after Wed, 21 Oct 2099 07:28:00 GMT',
-    ],
+  it.each<[string, string, number, string]>([
+    ['delta-seconds', ' 45 ', 45, 'retry after 45 seconds'],
+    ['singular 1 second', '1', 1, 'retry after 1 second'],
+    ['0 seconds', '0', 0, 'retry after 0 seconds'],
+    ['HTTP-date', 'Tue, 29 Dec 2026 00:01:30 GMT', 90, 'retry after 90 seconds'],
+    ['past HTTP-date', 'Tue, 29 Dec 2026 00:00:00 GMT', 0, 'retry after 0 seconds'],
   ])(
-    'carries %s Retry-After on an Algolia 403 into data and the hint in 1 fetch',
+    'carries %s Retry-After on an Algolia 403 as whole seconds into data and the hint in 1 fetch',
     async (_label, rawHeader, expectedRetryAfter, expectedWaitPhrase) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-29T00:00:00.000Z'));
       stubStatus(403, '<!doctype html><title>403</title>403 Forbidden', 'Forbidden', {
         'Content-Type': 'text/html',
         'Retry-After': rawHeader,
@@ -2667,6 +2745,28 @@ describe('HnService — upstream HTTP failures', () => {
       expect(hint).not.toContain('Wait several seconds');
       expect(hint).toMatch(/several minutes.*blocked/i);
       expect(hint).toMatch(/changing the input will not help/i);
+    },
+  );
+
+  it.each(['retry in 5', '-5', '1.5', '**Tue**, [x](y) _soon_'])(
+    'omits retryAfter and falls back to several seconds on Algolia 403 with malformed Retry-After %s',
+    async (rawHeader) => {
+      stubStatus(403, '<!doctype html><title>403</title>403 Forbidden', 'Forbidden', {
+        'Content-Type': 'text/html',
+        'Retry-After': rawHeader,
+      });
+
+      const err = await failure(
+        new HnService(1).search(
+          { query: 'rust', sort: 'relevance', count: 10, page: 0 },
+          createMockContext(),
+        ),
+      );
+
+      expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(1);
+      expect(err.code).toBe(JsonRpcErrorCode.RateLimited);
+      expect(err.data).not.toHaveProperty('retryAfter');
+      expect(hintOf(err)).toContain('Wait several seconds');
     },
   );
 
@@ -2789,28 +2889,40 @@ describe('HnService — upstream HTTP failures', () => {
 
     expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(1);
     expect(err.code).toBe(JsonRpcErrorCode.RateLimited);
-    expect(err.data).toMatchObject({ reason: 'upstream_rate_limited', retryAfter: '120' });
+    expect(err.data).toMatchObject({ reason: 'upstream_rate_limited', retryAfter: 120 });
     const hint = hintOf(err);
     expect(hint).toContain('retry after 120 seconds');
     expect(hint).not.toContain('Wait several seconds');
   });
 
-  it('carries the last Retry-After seen once honored retries run out', async () => {
-    /** 2 s sits inside the retry budget: withRetry sleeps it out between attempts, then gives up. */
+  it.each<[string, string, number, string]>([
+    ['2 seconds', '2', 2, 'retry after 2 seconds'],
+    ['1 second (singular)', '1', 1, 'retry after 1 second'],
+    ['0 seconds', '0', 0, 'retry after 0 seconds'],
+  ])(
+    'carries the last %s Retry-After seen once honored retries run out',
+    async (_label, rawHeader, expectedRetryAfter, expectedWaitPhrase) => {
+      /** Sits inside the retry budget: withRetry sleeps it out between attempts, then gives up. */
+      vi.useFakeTimers();
+      stubStatus(429, 'slow down', 'Too Many Requests', { 'Retry-After': rawHeader });
+
+      const pending = failure(new HnService(1).fetchItem(8863, createMockContext()));
+      await vi.advanceTimersByTimeAsync(120_000);
+      const err = await pending;
+
+      expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(4);
+      expect(err.data).toMatchObject({
+        reason: 'upstream_rate_limited',
+        retryAfter: expectedRetryAfter,
+      });
+      expect(hintOf(err)).toContain(expectedWaitPhrase);
+    },
+  );
+
+  it('converts an HTTP-date Retry-After into whole seconds on data and the hint', async () => {
     vi.useFakeTimers();
-    stubStatus(429, 'slow down', 'Too Many Requests', { 'Retry-After': '2' });
-
-    const pending = failure(new HnService(1).fetchItem(8863, createMockContext()));
-    await vi.advanceTimersByTimeAsync(120_000);
-    const err = await pending;
-
-    expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(4);
-    expect(err.data).toMatchObject({ reason: 'upstream_rate_limited', retryAfter: '2' });
-    expect(hintOf(err)).toContain('retry after 2 seconds');
-  });
-
-  it('carries an HTTP-date Retry-After verbatim, never as a count of seconds', async () => {
-    const date = 'Wed, 21 Oct 2099 07:28:00 GMT';
+    vi.setSystemTime(new Date('2026-12-29T00:00:00.000Z'));
+    const date = 'Tue, 29 Dec 2026 00:01:30 GMT';
     stubStatus(429, 'slow down', 'Too Many Requests', { 'Retry-After': date });
 
     const err = await failure(
@@ -2820,14 +2932,30 @@ describe('HnService — upstream HTTP failures', () => {
       ),
     );
 
+    expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(1);
     expect(err.data).toMatchObject({
       upstream: 'Algolia',
       reason: 'upstream_rate_limited',
-      retryAfter: date,
+      retryAfter: 90,
     });
     const hint = hintOf(err);
-    expect(hint).toContain(`retry after ${date}`);
-    expect(hint).not.toContain(`${date} seconds`);
+    expect(hint).toContain('retry after 90 seconds');
+    expect(hint).not.toContain(date);
+  });
+
+  it('omits retryAfter and falls back to several seconds on 429 with non-RFC Retry-After', async () => {
+    vi.useFakeTimers();
+    stubStatus(429, 'slow down', 'Too Many Requests', { 'Retry-After': 'not-a-date' });
+
+    const pending = failure(new HnService(1).fetchItem(8863, createMockContext()));
+    await vi.advanceTimersByTimeAsync(120_000);
+    const err = await pending;
+
+    expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(4);
+    expect(err.code).toBe(JsonRpcErrorCode.RateLimited);
+    expect(err.data).toMatchObject({ reason: 'upstream_rate_limited', status: 429 });
+    expect(err.data).not.toHaveProperty('retryAfter');
+    expect(hintOf(err)).toContain('Wait several seconds');
   });
 
   it('keeps the upstream URL and body out of a Retry-After 429', async () => {

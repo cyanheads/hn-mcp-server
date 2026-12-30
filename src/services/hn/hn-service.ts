@@ -13,7 +13,12 @@ import {
   serviceUnavailable,
   timeout,
 } from '@cyanheads/mcp-ts-core/errors';
-import { escapeMarkdownInline, fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import {
+  fetchWithTimeout,
+  logger,
+  requestContextService,
+  withRetry,
+} from '@cyanheads/mcp-ts-core/utils';
 
 import { getServerConfig } from '@/config/server-config.js';
 import type { AlgoliaHit, AlgoliaResponse, HnFeedType, HnItem, HnUser } from './types.js';
@@ -402,6 +407,15 @@ export function dateRangeToEpochSeconds(range: {
 }
 
 /**
+ * A Unix timestamp in seconds as whole-second ISO 8601 UTC, e.g.
+ * `2024-05-05T08:00:00Z`. Sub-second inputs truncate toward zero so the result
+ * never emits fractional milliseconds.
+ */
+export function isoSeconds(seconds: number): string {
+  return new Date(Math.trunc(seconds) * 1000).toISOString().replace('.000Z', 'Z');
+}
+
+/**
  * One slot of a {@link HnService.fetchItems} batch, in input order.
  *
  * - `item` — HN returned the item. It may be dead or deleted; callers filter.
@@ -610,15 +624,27 @@ export function timeBudgetCutSentence(slots: readonly ItemSlot[]): string {
 }
 
 /**
- * A 429's `Retry-After`, worded for a notice. A notice is authored Markdown and
- * the header is upstream text, so an HTTP-date (or anything else) is escaped.
+ * Whole non-negative seconds from an error's `data.retryAfter`, or `undefined`
+ * when absent or not a finite non-negative number.
+ */
+function retryAfterSeconds(error: McpError | undefined): number | undefined {
+  const value = error?.data?.retryAfter;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return;
+  const seconds = Math.ceil(value);
+  return seconds === 0 ? 0 : seconds;
+}
+
+function formatSeconds(seconds: number): string {
+  return `${seconds} second${seconds === 1 ? '' : 's'}`;
+}
+
+/**
+ * A 429's `Retry-After` (`data.retryAfter`, whole seconds), worded for a
+ * notice (`1 second`, `120 seconds`, or `several seconds` when absent).
  */
 export function waitFor(rateLimit: McpError | undefined): string {
-  const retryAfter = rateLimit?.data?.retryAfter;
-  if (typeof retryAfter !== 'string') return 'several seconds';
-  return /^\d+$/.test(retryAfter)
-    ? `${retryAfter} seconds`
-    : `until ${escapeMarkdownInline(retryAfter)}`;
+  const retryAfter = retryAfterSeconds(rateLimit);
+  return retryAfter !== undefined ? formatSeconds(retryAfter) : 'several seconds';
 }
 
 /**
@@ -689,20 +715,19 @@ function parseJsonBody<T>(text: string, upstream: string): T {
  * an upstream that answered with an error status. The exact status stays on
  * `data.status`.
  *
- * A raw `Retry-After` header (delta-seconds or an HTTP-date), which
- * `fetchWithTimeout` leaves on the cause, is trimmed and copied to
- * `data.retryAfter` when non-empty and named in the hint, so the caller can
- * wait exactly the interval the upstream asked for. Algolia's 403 is not
- * retried (its underlying code is `Forbidden`, outside `withRetry`'s transient
- * set), and its hint adds the caveat that persisting for several minutes may
- * mean the address is blocked.
+ * A `Retry-After` wait in whole non-negative seconds, which `fetchWithTimeout`
+ * parses from either RFC 9110 form (delta-seconds or HTTP-date) onto the cause,
+ * is copied to `data.retryAfter` and named in the hint, so the caller can wait
+ * exactly the interval the upstream asked for. Algolia's 403 is not retried
+ * (its underlying code is `Forbidden`, outside `withRetry`'s transient set),
+ * and its hint adds the caveat that persisting for several minutes may mean
+ * the address is blocked.
  */
 function upstreamFailureFor(upstream: string, status: number, cause: McpError): McpError {
   const isAlgoliaBurstLimit = upstream === 'Algolia' && status === 403;
   if (status === 429 || isAlgoliaBurstLimit) {
-    const header = cause.data?.retryAfter;
-    const retryAfter = typeof header === 'string' ? header.trim() || undefined : undefined;
-    const wait = retryAfter && (/^\d+$/.test(retryAfter) ? `${retryAfter} seconds` : retryAfter);
+    const retryAfter = retryAfterSeconds(cause);
+    const wait = retryAfter !== undefined ? formatSeconds(retryAfter) : undefined;
     const baseHint = wait
       ? `${upstream} is rate-limiting this server and asked it to retry after ${wait}. Wait that long before retrying the same call, and reduce how often it is called.`
       : `${upstream} is rate-limiting this server. Wait several seconds before retrying the same call, and reduce how often it is called.`;
@@ -715,7 +740,7 @@ function upstreamFailureFor(upstream: string, status: number, cause: McpError): 
         upstream,
         status,
         reason: 'upstream_rate_limited',
-        ...(retryAfter && { retryAfter }),
+        ...(retryAfter !== undefined && { retryAfter }),
         recovery: { hint },
       },
       { cause },
@@ -981,6 +1006,9 @@ export class HnService {
    * query, and the response is the filters' own result. When `urlAlone` is true
    * alongside a query, `typoTolerance=false` and `queryType=prefixNone` are also
    * sent so URL lookups do not match near-miss digits or longer prefix words.
+   * When `prefixNone` is true without `urlAlone`, only `queryType=prefixNone` is
+   * sent, keeping typo tolerance on while preventing single-letter prefix
+   * expansion on the last term.
    *
    * Each highlight value that lines up with the hit's own copy of its field
    * comes back with the numeric references Algolia decoded in it put back from
@@ -991,6 +1019,7 @@ export class HnService {
     params: {
       query?: string | undefined;
       urlAlone?: boolean | undefined;
+      prefixNone?: boolean | undefined;
       restrictSearchableAttributes?: readonly string[] | undefined;
       tags?: string | undefined;
       author?: string | undefined;
@@ -1013,6 +1042,8 @@ export class HnService {
       url.searchParams.set('getRankingInfo', '1');
       if (params.urlAlone) {
         url.searchParams.set('typoTolerance', 'false');
+        url.searchParams.set('queryType', 'prefixNone');
+      } else if (params.prefixNone) {
         url.searchParams.set('queryType', 'prefixNone');
       }
     }
@@ -1061,8 +1092,15 @@ export class HnService {
 let _service: HnService | undefined;
 
 export function initHnService(): void {
-  const { concurrencyLimit } = getServerConfig();
+  const { concurrencyLimit, excerptView } = getServerConfig();
   _service = new HnService(concurrencyLimit);
+  logger.info(
+    'HN service initialized',
+    requestContextService.createRequestContext({
+      operation: 'initHnService',
+      additionalContext: { excerptView },
+    }),
+  );
 }
 
 export function getHnService(): HnService {

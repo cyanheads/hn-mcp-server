@@ -798,6 +798,312 @@ describe('step order', () => {
       urlAlone: false,
       mappedQuotePairs: 0,
       droppedHyphens: [],
+      prefixNone: false,
+      compounds: [],
+      booleanOperators: [],
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #96 — trailing single ASCII letter prefix exception and & / / compounds.
+// ---------------------------------------------------------------------------
+
+describe('trailing single-letter prefix exception (#96)', () => {
+  it.each([
+    'C',
+    'c',
+    'Plan B',
+    'Plan b',
+    'AT&T',
+    'I/O',
+    'M&A',
+    'A/B',
+    'A/B/C',
+    'USB-C',
+    'Objective-C',
+    'rust -c d',
+    'foo & b',
+    'foo / b',
+    'foo - b',
+    'C OR D',
+    '"foo" C',
+    '"foo"C',
+    '"foo C',
+    'a"b C',
+    '"a" "b C',
+    '“foo C',
+    '27” C',
+    '"foo"-c',
+    'c++ a',
+    'node.js a',
+    'x86_64 a',
+    'foo.a',
+    'foo_a',
+    'foo:a',
+    'foo=a',
+    'foo=-a',
+    'foo,a',
+    '(C',
+    'a/b-c',
+    'rust --c',
+    '115T/s',
+    '“AT&T” OR C',
+    'a-b C',
+  ])('sets prefixNone: true for %j', (typed) => {
+    expect(prepareQuery(typed).prefixNone).toBe(true);
+  });
+
+  it.each([
+    'GPT-4',
+    'H-1B',
+    'T-Mobile',
+    'Wi-Fi',
+    'C-19',
+    'c++',
+    'c#',
+    'F#',
+    'C+',
+    'a+b',
+    'a#b',
+    '+a',
+    '#a',
+    "'a",
+    '’a',
+    "don't",
+    'don’t',
+    "O'B",
+    'é',
+    'e\u0301a',
+    '𝐀a',
+    'CI/CD',
+    'TCP/IP',
+    'AND/OR',
+    'S&P 500',
+    'A/B testing',
+    'AT&T!',
+    '24/7',
+    'HTTP/2',
+    'rust -c',
+    '-c',
+    '-I/O',
+    'rust -I/O',
+    'rust -AT&T',
+    'rust -USB-C',
+    'C -rust',
+    'Plan B?',
+    'C.',
+    '(C)',
+    'C)',
+    '"C"',
+    '"AT&T"',
+    '“AT&T”',
+    'C ',
+    'Plan B ',
+    'https://example.com/a',
+    'example.com/a',
+    'https://example.com/OR/C',
+    'example.com/a/b',
+    'rust',
+  ])('sets prefixNone: false for %j', (typed) => {
+    expect(prepareQuery(typed).prefixNone).toBe(false);
+  });
+});
+
+describe('& and / single-character compounds (#96)', () => {
+  it.each([
+    ['AT&T', ['AT&T']],
+    ['I/O', ['I/O']],
+    ['M&A', ['M&A']],
+    ['A/B', ['A/B']],
+    ['S&P 500', ['S&P']],
+    ['A/B testing', ['A/B']],
+    ['AT&T!', ['AT&T']],
+    ['24/7', ['24/7']],
+    ['A/B/C', ['A/B/C']],
+    ['R&D', ['R&D']],
+    ['Q&A', ['Q&A']],
+    ['3/4', ['3/4']],
+    ['HTTP/2', ['HTTP/2']],
+    ['C/CUDA', ['C/CUDA']],
+    ['115T/s', ['115T/s']],
+    ['(AT&T)', ['AT&T']],
+    ['(I/O)?', ['I/O']],
+    ['AT&T, I/O.', ['AT&T', 'I/O']],
+    ['AT&T vs AT&T vs at&t', ['AT&T']],
+    ['AT&T OR Verizon', ['AT&T']],
+    ['AT&T -Verizon', ['AT&T']],
+    ['é/a', ['é/a']],
+    ['π/2', ['π/2']],
+    ['"foo" AT&T', ['AT&T']],
+  ])('detects compounds in %j as %j', (typed, expected) => {
+    expect(prepareQuery(typed).compounds).toEqual(expected);
+  });
+
+  it.each([
+    'CI/CD',
+    'TCP/IP',
+    'AND/OR',
+    'UI/UX',
+    'B2B/B2C',
+    'foo & b',
+    'foo / b',
+    '"AT&T"',
+    '“AT&T”',
+    '“AT&T” OR C',
+    '-I/O',
+    'rust -I/O',
+    'rust -AT&T',
+    'https://example.com/a/b',
+    'example.com/a/b',
+    'see https://example.com/a/b',
+    'see example.com/a/b',
+    'foo=bar&a=1',
+    '/a/b',
+    'a//b',
+    'a/',
+    'a&',
+    '&a',
+    '/a',
+    'v1.2/a',
+    'C/C++',
+    'I/O-bound',
+    'GPT-4',
+    'USB-C',
+  ])('detects no compound in %j', (typed) => {
+    expect(prepareQuery(typed).compounds).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #97 — uppercase Boolean operators (OR, AND, NOT) outside quotes and urlAlone.
+// ---------------------------------------------------------------------------
+
+describe('Boolean operators (#97)', () => {
+  it.each([
+    ['rust OR go', ['OR']],
+    ['rust AND zig', ['AND']],
+    ['NOT zig', ['NOT']],
+    ['NOT "zig"', ['NOT']],
+    ['rust NOT zig', ['NOT']],
+    ['rust NOT -zig', ['NOT']],
+    ['"rust" OR "go"', ['OR']],
+    ['rust AND NOT zig', ['AND', 'NOT']],
+    ['rust OR NOT zig', ['OR', 'NOT']],
+    ['NOT rust OR zig', ['NOT', 'OR']],
+    ['rust OR go OR zig', ['OR']],
+    ['rust AND go AND zig', ['AND']],
+    ['NOT a NOT b', ['NOT']],
+    ['NOT NOT zig', ['NOT']],
+    ['a OR b AND c', ['OR', 'AND']],
+    ['a OR b AND NOT c', ['OR', 'AND', 'NOT']],
+    ['C OR D', ['OR']],
+    ['AT&T OR Verizon', ['OR']],
+    ['“AT&T” OR C', ['OR']],
+    ['rust OR -go', ['OR']],
+    ['-rust OR go', ['OR']],
+    ['(rust) OR (go)', ['OR']],
+    ['rust OR (go)', ['OR']],
+    ['"rust OR go', ['OR']],
+    ['"a" "b OR c', ['OR']],
+    ['NOT "OR"', ['NOT']],
+    ['Portland OR jobs', ['OR']],
+    ['x=-a OR b', ['OR']],
+  ])('detects Boolean operators in %j as %j', (typed, expected) => {
+    expect(prepareQuery(typed).booleanOperators).toEqual(expected);
+    expect(prepareQuery(typed).query).toBe(
+      typed.startsWith('“') ? '"AT&T" OR C' : typed === 'x=-a OR b' ? 'x=a OR b' : typed,
+    );
+  });
+
+  it.each([
+    'rust or go',
+    'rust and zig',
+    'not zig',
+    'rust Or go',
+    'rust And zig',
+    'Not zig',
+    '"rust OR go"',
+    '“rust OR go”',
+    '"rust AND zig"',
+    '“NOT zig”',
+    '"rust OR go" "x',
+    'Portland OR',
+    'OR gate',
+    'AND gate',
+    'OR',
+    'AND',
+    'NOT',
+    'rust NOT',
+    'OR AND',
+    'rust AND OR',
+    'OR AND zig',
+    'NOT OR',
+    'NOT AND zig',
+    'rust OR !!!',
+    '!!! OR zig',
+    'NOT !!!',
+    '"" OR rust',
+    'NOT ""',
+    'rust -NOT',
+    'rust -OR',
+    'rust -AND',
+    '-OR',
+    'AND/OR',
+    'OR/AND',
+    'OR-gate',
+    'NOT-found',
+    'rust (OR) go',
+    'rust OR, go',
+    'rust | go',
+    'x,-OR y',
+    'https://example.com/OR/test',
+    'https://example.com/OR/C',
+    'example.com/AND/NOT/x',
+  ])('detects no Boolean operator in %j', (typed) => {
+    expect(prepareQuery(typed).booleanOperators).toEqual([]);
+  });
+});
+
+describe('combined #96, #97, and existing rewrites', () => {
+  it('evaluates #96 and #97 after quote mapping and glued-hyphen dropping', () => {
+    expect(prepareQuery('“AT&T” OR C')).toMatchObject({
+      query: '"AT&T" OR C',
+      mappedQuotePairs: 1,
+      prefixNone: true,
+      compounds: [],
+      booleanOperators: ['OR'],
+    });
+
+    expect(prepareQuery('AT&T OR Verizon')).toMatchObject({
+      query: 'AT&T OR Verizon',
+      prefixNone: false,
+      compounds: ['AT&T'],
+      booleanOperators: ['OR'],
+    });
+
+    expect(prepareQuery('C OR D')).toMatchObject({
+      query: 'C OR D',
+      prefixNone: true,
+      compounds: [],
+      booleanOperators: ['OR'],
+    });
+
+    expect(prepareQuery('x=-a OR b')).toMatchObject({
+      query: 'x=a OR b',
+      droppedHyphens: [{ index: 2, excerpt: '=-a' }],
+      prefixNone: true,
+      compounds: [],
+      booleanOperators: ['OR'],
+    });
+
+    expect(prepareQuery('https://example.com/OR/C')).toMatchObject({
+      query: 'example.com/OR/C',
+      urlAlone: true,
+      droppedPrefix: 'https://',
+      prefixNone: false,
+      compounds: [],
+      booleanOperators: [],
     });
   });
 });
@@ -956,6 +1262,33 @@ describe('worst-case timing', () => {
     'excludedTerms stays linear on %s',
     (_label, make) => {
       expectLinearCpu({ make, run: excludedTerms });
+    },
+    0,
+  );
+});
+
+describe('worst-case timing — query analysis', () => {
+  const repeat = (unit: string) => (n: number) =>
+    unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
+
+  it.each([
+    ['one long line ending in a break', (n: number) => `${repeat('§1 x')(n)}\ny`],
+    ['breaks throughout', repeat('  \r\n')],
+    ['repeated unclosed quotes', (n: number) => `${repeat('"a ')(n)}"b C`],
+    ['odd quote run ending in operator and letter', (n: number) => `${repeat('"')(n)} OR a`],
+    ['repeated ampersands and slashes', repeat('&/-')],
+    ['repeated single-char compounds', repeat('a/b ')],
+    ['one long compound chain', (n: number) => `${repeat('a/')(n)}b`],
+    ['wrapped compounds', repeat('(a&b)! ')],
+    ['repeated OR operators', repeat('a OR ')],
+    ['repeated AND NOT operators', repeat('a AND NOT ')],
+    ['repeated NOT chain', (n: number) => `${repeat('NOT ')(n)}a`],
+    ['repeated single letters', repeat('a ')],
+    ['alternating separators and letters', repeat('a/b&c-d ')],
+  ])(
+    'prepareQuery stays linear on %s',
+    (_label, make) => {
+      expectLinearCpu({ make, run: prepareQuery });
     },
     0,
   );

@@ -5,7 +5,8 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { markdownLink } from '@cyanheads/mcp-ts-core/utils';
+import { ATTR_MCP_TOOL_NAME, createCounter, markdownLink } from '@cyanheads/mcp-ts-core/utils';
+import { excerptViewEnabled } from '@/config/server-config.js';
 import {
   codeSpan,
   escapeHighlight,
@@ -13,7 +14,9 @@ import {
   escapeQuoted,
   quoteBody,
 } from '@/mcp-server/tools/markdown-escape.js';
+import { extractExcerpt } from '@/mcp-server/tools/search-excerpt.js';
 import {
+  type BooleanOperator,
   type DroppedHyphen,
   excludedTerms,
   prepareQuery,
@@ -27,6 +30,7 @@ import {
   decodeHtmlEntities,
   extractDomain,
   getHnService,
+  isoSeconds,
   normalizeUrl,
   stripHtml,
   stripHtmlPreservingEm,
@@ -41,6 +45,53 @@ const HIT_CEILING = 1000;
 
 /** Most hits one call serves: every hit Algolia does. */
 const COUNT_CAP = HIT_CEILING;
+
+/** All projection views when `HN_EXCERPT_VIEW` is enabled. */
+const ALL_VIEWS = ['full', 'compact', 'excerpt'] as const;
+
+/** Original projection views advertised and accepted when `HN_EXCERPT_VIEW=false`. */
+const ORIGINAL_VIEWS = ['full', 'compact'] as const;
+
+type SearchView = (typeof ALL_VIEWS)[number];
+
+const excerptViews = createCounter(
+  'hn.search.excerpt_view',
+  'hn_search_content calls requesting the excerpt view',
+  '{calls}',
+);
+
+const VIEW_DESCRIPTION_ALL =
+  'How much of each hit to return. "full" includes every field. "compact" omits the two body-text fields — `text` and `highlights.text` — which together can repeat a long comment twice per hit; everything else (id, type, title, url, domain, author, points, numComments, childCount, createdAt, indexUpdatedAt, storyTitle, storyId, parentId, storyUrl, title highlight, matchedWords) is unchanged. "excerpt" keeps those same compact fields and adds `excerpt`: up to 25 whole words extracted locally from the body around the first aligned body match (or from the start when unhighlighted), omitted when the hit has no body. Use "compact" or "excerpt" to scan many results, then pass a hit id to hn_get_thread to read the full body.';
+
+const VIEW_DESCRIPTION_ORIGINAL =
+  'How much of each hit to return. "full" includes every field. "compact" omits the two body-text fields — `text` and `highlights.text` — which together can repeat a long comment twice per hit; everything else (id, type, title, url, domain, author, points, numComments, childCount, createdAt, indexUpdatedAt, storyTitle, storyId, parentId, storyUrl, title highlight, matchedWords) is unchanged. Use "compact" to scan many results, then pass a hit id to hn_get_thread to read the body you skipped.';
+
+/**
+ * Dynamic `view` input schema: reads `excerptViewEnabled()` on every parse and
+ * JSON Schema conversion so `HN_EXCERPT_VIEW=false` hides `"excerpt"` from the
+ * advertised enum, description, and invalid-option errors alike.
+ */
+const viewInput = z
+  .string()
+  .check(({ issues, value }) => {
+    const allowed: readonly string[] = excerptViewEnabled() ? ALL_VIEWS : ORIGINAL_VIEWS;
+    if (allowed.includes(value)) return;
+    issues.push({
+      code: 'invalid_value',
+      values: [...allowed],
+      input: value,
+      message: `Invalid option: expected one of ${allowed.map((v) => JSON.stringify(v)).join('|')}`,
+    });
+  })
+  .default('full')
+  .meta({
+    get enum() {
+      return excerptViewEnabled() ? [...ALL_VIEWS] : [...ORIGINAL_VIEWS];
+    },
+    get description() {
+      return excerptViewEnabled() ? VIEW_DESCRIPTION_ALL : VIEW_DESCRIPTION_ORIGINAL;
+    },
+  });
 
 /** The content types `tags` accepts. */
 const SEARCH_TAGS = [
@@ -173,17 +224,20 @@ const searchCriteria = z
       .describe('Creation-time window as applied, with only the bounds that were set.'),
     sort: z.enum(['relevance', 'date']).describe('Sort order used.'),
     count: z.number().describe('Hits per page sent.'),
-    view: z.enum(['full', 'compact']).describe('Projection applied to each hit.'),
+    view: z.enum(ALL_VIEWS).meta({
+      get enum() {
+        return excerptViewEnabled() ? [...ALL_VIEWS] : [...ORIGINAL_VIEWS];
+      },
+      get description() {
+        return 'Projection applied to each hit.';
+      },
+    }),
   })
   .describe(
     'The criteria this search ran with: each filter that was set, as sent — searchIn deduplicated in order, author as searched (trimmed, one leading @ dropped), dateRange bounds as the exclusive UTC instants applied — then sort, count, and view, defaults included. Unset filters are absent. The searched query is in query.',
   );
 
 type SearchCriteria = z.infer<typeof searchCriteria>;
-
-/** A whole Unix second as ISO 8601 UTC, e.g. `2024-05-05T08:00:00Z`. */
-const isoSeconds = (seconds: number) =>
-  new Date(seconds * 1000).toISOString().replace('.000Z', 'Z');
 
 /** One trailer line for the criteria; `author`, the one free-text value, is escaped inside its quotes. */
 function renderCriteria(c: SearchCriteria): string {
@@ -236,6 +290,10 @@ function appliedFilters(
 /** What the search notice is composed from: the inputs as searched, and the page Algolia returned. */
 export interface SearchNoticeFacts {
   author?: string | undefined;
+  /** Standalone uppercase Boolean operators found in the query outside quotes and `urlAlone`, deduplicated in query order. */
+  booleanOperators?: readonly BooleanOperator[] | undefined;
+  /** Unquoted positive `&`/`/` alphanumeric compounds with at least one single-character side, deduplicated in query order. */
+  compounds?: readonly string[] | undefined;
   /** The count the search ran at, which is the cap when the caller asked for more. */
   count: number;
   /** The sentence for a count above its per-call cap. */
@@ -253,6 +311,8 @@ export interface SearchNoticeFacts {
   otherSpelling?: string | undefined;
   page: number;
   parentId?: number | undefined;
+  /** Whether prefix matching was turned off (while keeping typo tolerance on) because the query ended in a single ASCII letter. */
+  prefixNone?: boolean | undefined;
   /** The query sent to Algolia; absent for a filter-only search. */
   query?: string | undefined;
   /** Fields the query was restricted to; absent when all fields were searched. */
@@ -325,12 +385,53 @@ function codeList(values: readonly string[], type: 'conjunction' | 'disjunction'
   return new Intl.ListFormat('en', { type }).format(values.map(codeSpan));
 }
 
+/** Replacement guidance for each standalone uppercase Boolean operator. */
+const BOOLEAN_OPERATOR_GUIDANCE: Record<BooleanOperator, { multi: string; single: string }> = {
+  OR: {
+    single: 'run one search per alternative instead',
+    multi: 'run one search per alternative',
+  },
+  AND: {
+    single: 'omit it instead, since every term is already required',
+    multi: 'omit it (every term is already required)',
+  },
+  NOT: {
+    single: `put ${codeSpan('-')} directly before the word to exclude instead`,
+    multi: `put ${codeSpan('-')} directly before the word to exclude`,
+  },
+};
+
+/** Notice sentence explaining Algolia's tokenization of `&`/`/` compounds with a single-character side. */
+function compoundSentence(compounds: readonly string[]): string {
+  const one = compounds.length === 1;
+  const hasAmp = compounds.some((compound) => compound.includes('&'));
+  const hasSlash = compounds.some((compound) => compound.includes('/'));
+  const sep = hasAmp && hasSlash ? '& and /' : hasAmp ? '&' : '/';
+  const quoted = compounds.map((compound) => `"${compound}"`);
+  return `Algolia splits ${codeList(compounds)} on ${sep} and matches ${one ? 'its' : 'their'} parts anywhere in the record rather than adjacent; quote ${one ? 'it' : 'them'} as ${codeList(quoted)} to match those words as a phrase (punctuation is still not matched literally).`;
+}
+
+/** Notice sentence for uppercase Boolean operators searched as required words. */
+function booleanOperatorSentence(operators: readonly BooleanOperator[]): string {
+  const [only] = operators;
+  if (operators.length === 1 && only != null) {
+    return `Algolia has no Boolean operators, so ${codeSpan(only)} was searched as a required word; ${BOOLEAN_OPERATOR_GUIDANCE[only].single}.`;
+  }
+  const guidance = operators
+    .map((op) => `for ${codeSpan(op)}, ${BOOLEAN_OPERATOR_GUIDANCE[op].multi}`)
+    .join('; ');
+  return `Algolia has no Boolean operators, so ${codeList(operators)} were searched as required words; ${guidance}.`;
+}
+
 /**
- * The query's own sentences, in the order its rewrites ran: the URL prefix
- * dropped, the URL-alone `#fragments` and tracking-parameters hint on an empty
- * first page, the URL's other spelling, the hyphens dropped, then what Algolia
- * excluded from what was sent — the phrases and hosts, whose exclusion matches
- * nothing, before the words. Two hyphens with the same excerpt are named once.
+ * The query's own sentences, in the order its rewrites and checks ran: the URL
+ * prefix dropped, the URL-alone `#fragments` and tracking-parameters hint on
+ * an empty first page, the URL's other spelling, the hyphens dropped, the
+ * trailing single-letter prefix exception, `&`/`/` single-character compound
+ * tokenization advice, standalone uppercase Boolean operators, then what
+ * Algolia excluded from what was sent — the phrases and hosts, whose exclusion
+ * matches nothing, before the words. Two hyphens with the same excerpt are
+ * named once.
  */
 function querySentences(facts: SearchNoticeFacts, emptyFirstPage: boolean): string[] {
   const sentences: string[] = [];
@@ -355,6 +456,17 @@ function querySentences(facts: SearchNoticeFacts, emptyFirstPage: boolean): stri
     sentences.push(
       `The hyphen${one ? '' : 's'} in ${codeList(excerpts)} ${one ? 'was' : 'were'} dropped from the query, so the word after ${one ? 'it' : 'each'} is searched for; to exclude a word, put a space before its -.`,
     );
+  }
+  if (facts.prefixNone) {
+    sentences.push(
+      'Prefix matching was turned off for this search because the query ends in a single letter, so it matches that letter as a word rather than every word starting with it; typo tolerance stayed on.',
+    );
+  }
+  if (facts.compounds?.length) {
+    sentences.push(compoundSentence(facts.compounds));
+  }
+  if (facts.booleanOperators?.length) {
+    sentences.push(booleanOperatorSentence(facts.booleanOperators));
   }
   /** Algolia writes an excluded phrase or host in quotes, with the - inside them; the quoted form already searches for it. */
   const phrases = facts.excludedTerms?.filter((term) => term.startsWith('"')) ?? [];
@@ -547,7 +659,13 @@ const searchHit = z
       .string()
       .optional()
       .describe(
-        `Body text, HTML stripped: a comment's text, a text post's body, or a job's description. Italics come back as \`*…*\`, indistinguishable from asterisks typed in the text. A job description is returned but not keyword-searched or highlighted. A poll's text and a poll option's text are not in the search index, so poll and poll-option hits never carry text even when the item has some — hn_get_thread with the hit's id reads it. Absent when the hit has no body, and always absent under view "compact" — call hn_get_thread with this id to read it.`,
+        `Body text, HTML stripped: a comment's text, a text post's body, or a job's description. Italics come back as \`*…*\`, indistinguishable from asterisks typed in the text. A job description is returned but not keyword-searched or highlighted. A poll's text and a poll option's text are not in the search index, so poll and poll-option hits never carry text even when the item has some — hn_get_thread with the hit's id reads it. Absent when the hit has no body, and always absent under view "compact" and view "excerpt" — call hn_get_thread with this id to read it.`,
+      ),
+    excerpt: z
+      .string()
+      .optional()
+      .describe(
+        'Short body excerpt returned only under view "excerpt": up to 25 whole words from the HTML-stripped body (comment_text, story_text, or job_text) with whitespace collapsed to single spaces, centered on the first aligned body match or starting at the beginning when unhighlighted, unalignable, or on a job, with `…` only where words were omitted (bodies of 25 words or fewer are returned whole without `…`). Absent when the hit has no body, and always absent under view "full" and view "compact" — call hn_get_thread with this id to read the full body.',
       ),
     highlights: z
       .object({
@@ -561,7 +679,7 @@ const searchHit = z
           .string()
           .optional()
           .describe(
-            'The matched body in full, not a snippet (comment_text or story_text), HTML stripped, with matched terms wrapped in `<em>…</em>` — the same text as `text` plus its markers, so italics come back as `*…*` here too, indistinguishable from asterisks typed in the text. A literal `<em>` typed into the body is indistinguishable from a marker. Absent when Algolia returned no highlight for the body, which does not mean the body lacks the query terms: Algolia leaves some bodies that hold every term unhighlighted. Always absent under view "compact", where matchedWords still lists the matched terms.',
+            'The matched body in full, not a snippet (comment_text or story_text), HTML stripped, with matched terms wrapped in `<em>…</em>` — the same text as `text` plus its markers, so italics come back as `*…*` here too, indistinguishable from asterisks typed in the text. A literal `<em>` typed into the body is indistinguishable from a marker. Absent when Algolia returned no highlight for the body, which does not mean the body lacks the query terms: Algolia leaves some bodies that hold every term unhighlighted. Always absent under view "compact" and view "excerpt", where matchedWords still lists the matched terms.',
           ),
         matchedWords: z
           .array(z.string())
@@ -579,12 +697,36 @@ const searchHit = z
 type SearchHit = z.infer<typeof searchHit>;
 
 /**
- * Project an Algolia hit into a search hit. Under `includeBody`, `text`
- * carries its body and its highlights carry the body too — the matched body in
- * full, with markers.
+ * The Algolia highlight for whichever body field (`comment_text` or
+ * `story_text`) `projectHit` reads as the hit's body, when Algolia highlighted
+ * it. A job's `job_text` is never highlighted.
  */
-function projectHit(hit: AlgoliaHit, includeBody: boolean): SearchHit {
-  const rawText = includeBody ? (hit.comment_text ?? hit.story_text ?? hit.job_text) : undefined;
+function bodyHighlightFor(hit: AlgoliaHit): AlgoliaHighlightValue | undefined {
+  const h = hit._highlightResult;
+  if (!h) return;
+  const candidate =
+    hit.comment_text != null ? h.comment_text : hit.story_text != null ? h.story_text : undefined;
+  return candidate && candidate.matchLevel !== 'none' ? candidate : undefined;
+}
+
+/**
+ * Project an Algolia hit into a search hit: `"full"` carries `text` and
+ * `highlights.text`; `"compact"` omits both; `"excerpt"` keeps compact fields
+ * and adds a local 25-word `excerpt` when the hit has a non-empty body.
+ */
+function projectHit(hit: AlgoliaHit, view: SearchView): SearchHit {
+  const includeBody = view === 'full';
+  const rawText =
+    view === 'compact' ? undefined : (hit.comment_text ?? hit.story_text ?? hit.job_text);
+  const strippedBody = rawText ? stripHtml(rawText) || undefined : undefined;
+  let excerpt: string | undefined;
+  if (view === 'excerpt' && strippedBody) {
+    const bodyHl = bodyHighlightFor(hit);
+    excerpt = extractExcerpt(
+      strippedBody,
+      bodyHl ? stripHtmlPreservingEm(bodyHl.value) : undefined,
+    );
+  }
   const url = normalizeUrl(hit.url);
   const domain = extractDomain(url);
   const storyUrl = normalizeUrl(hit.story_url);
@@ -606,7 +748,8 @@ function projectHit(hit: AlgoliaHit, includeBody: boolean): SearchHit {
     storyId: hit.story_id ?? undefined,
     ...(hit.parent_id != null && { parentId: hit.parent_id }),
     ...(storyUrl && { storyUrl }),
-    text: rawText ? stripHtml(rawText) || undefined : undefined,
+    text: includeBody ? strippedBody : undefined,
+    ...(excerpt && { excerpt }),
     ...(highlights && { highlights }),
   };
 }
@@ -639,9 +782,20 @@ function renderHighlights(hl: NonNullable<SearchHit['highlights']>): string {
   return parts.length ? `\n\n> match — ${parts.join(' | ')}` : '';
 }
 
-/** A hit's body, quoted on the lines under its meta line and links. */
+/**
+ * A hit's body (full text and/or excerpt), quoted on the lines under its meta
+ * line and links. Each field renders independently so `format-parity` sees
+ * every populated output field, even though a real response emits at most one.
+ * A blank line closes the excerpt's blockquote before the `hn_get_thread`
+ * pointer so CommonMark renders the pointer as a separate paragraph.
+ */
 function renderBody(h: SearchHit): string {
-  return h.text ? `\n${quoteBody(h.text)}` : '';
+  let out = '';
+  if (h.text) out += `\n${quoteBody(h.text)}`;
+  if (h.excerpt) {
+    out += `${out ? '\n\n' : '\n'}${quoteBody(h.excerpt)}\n\nFull text: hn_get_thread with itemId ${h.id}`;
+  }
+  return out;
 }
 
 /** How a hit whose record lacks its title is headed. Comments and poll options never have one. */
@@ -846,7 +1000,7 @@ export const searchHn = tool('hn_search_content', {
       )
       .optional()
       .describe(
-        `Search terms. Supports simple keywords — Algolia handles stemming and relevance, and a hit must contain every term. Matching is typo-tolerant and the last term also matches as a prefix (zig matches Zigbee); wrap a term in double quotes to match it exactly ("zig"), or put - before one to exclude it ("zig" -devlog); a - before a phrase or host (-"release notes", -ziglang.org) makes the search match nothing, so put - before each of its words instead (-release -notes). Typographic double quotes that pair up (“zig”, „zig“, «zig», ＂zig＂) are sent as ", the only quote Algolia reads, unless they sit inside or enclose a phrase in straight quotes ("27” monitor" and “rust "async" runtime” stay as typed), and a - glued to punctuation (v=-abc, /-10x, zig,-devlog) is dropped, since Algolia can read it as excluding the word after it; notice names each hyphen dropped, and every word or phrase Algolia reports it excluded. Trimmed before searching; blank or whitespace-only input is rejected, and a query with no searchable term, such as !!! or a lone &, is rejected rather than run as a filter-only search. At most ${QUERY_MAX_BYTES} bytes of UTF-8 once rewritten; a longer query is rejected before searching. To find discussions of a page, pass its URL alone: a query with no spaces that starts with http://, https://, or www. (with characters after it) is searched without that prefix, so submissions under either scheme, with or without www., all match. A URL alone, which includes a bare host and path such as en.wikipedia.org/wiki/Zig, runs with typo tolerance and prefix matching off so near-miss digits or longer words do not match — it still matches by its tokenized words rather than as a phrase, so another page containing all of those words can appear — and keeps its quote marks as typed; when its path holds non-ASCII characters or parentheses, notice gives the same URL spelled the other way to search too, since Algolia matches the two spellings separately — its escapes of them decoded, or else its non-ASCII characters percent-encoded, and its parentheses only when it holds no non-ASCII character — unless that spelling would be too long to search. Omit for a filter-only search, which needs at least one of ${FILTER_LIST}.`,
+        `Search terms. Supports simple keywords — Algolia handles stemming and relevance, and a hit must contain every term. Matching is typo-tolerant and the last term also matches as a prefix (zig matches Zigbee), except when the prepared query ends in a single unquoted positive ASCII letter (such as C, Plan B, AT&T, or USB-C), where prefix matching is turned off while typo tolerance stays on; Algolia splits & and / compounds (such as AT&T, I/O, or 24/7) into separate words, so wrap one in double quotes ("AT&T") to match its parts adjacent as a phrase (punctuation is not matched literally); wrap a term in double quotes to match it exactly ("zig"), or put - before one to exclude it ("zig" -devlog); a - before a phrase or host (-"release notes", -ziglang.org) makes the search match nothing, so put - before each of its words instead (-release -notes). Algolia has no Boolean operators: uppercase OR, AND, and NOT are searched as required words (run one search per alternative for OR, omit AND, and put - directly before a word for NOT). Typographic double quotes that pair up (“zig”, „zig“, «zig», ＂zig＂) are sent as ", the only quote Algolia reads, unless they sit inside or enclose a phrase in straight quotes ("27” monitor" and “rust "async" runtime” stay as typed), and a - glued to punctuation (v=-abc, /-10x, zig,-devlog) is dropped, since Algolia can read it as excluding the word after it; notice names each hyphen dropped, any single-letter prefix exception, & or / compound tokenization advice, uppercase Boolean operators searched as required words, and every word or phrase Algolia reports it excluded. Trimmed before searching; whitespace-only input is rejected (an empty string reads as omitted), and a query with no searchable term, such as !!! or a lone &, is rejected rather than run as a filter-only search. At most ${QUERY_MAX_BYTES} bytes of UTF-8 once rewritten; a longer query is rejected before searching. To find discussions of a page, pass its URL alone: a query with no spaces that starts with http://, https://, or www. (with characters after it) is searched without that prefix, so submissions under either scheme, with or without www., all match. A URL alone, which includes a bare host and path such as en.wikipedia.org/wiki/Zig, runs with typo tolerance and prefix matching off so near-miss digits or longer words do not match — it still matches by its tokenized words rather than as a phrase, so another page containing all of those words can appear — and keeps its quote marks as typed; when its path holds non-ASCII characters or parentheses, notice gives the same URL spelled the other way to search too, since Algolia matches the two spellings separately — its escapes of them decoded, or else its non-ASCII characters percent-encoded, and its parentheses only when it holds no non-ASCII character — unless that spelling would be too long to search. Omit for a filter-only search, which needs at least one of ${FILTER_LIST}.`,
       ),
     searchIn: z
       .array(z.enum(SEARCH_IN_FIELDS))
@@ -867,7 +1021,7 @@ export const searchHn = tool('hn_search_content', {
     author: searchAuthorInput('omit author to search all authors.')
       .optional()
       .describe(
-        `Filter results to a specific author — useful for finding a user's posts on a topic. Takes one username per call. Matches the HN username exactly and is case-sensitive, so a re-cased name finds nothing. Trimmed, and one leading @ is dropped, so "@pg" searches pg; a name that still holds whitespace is rejected as a display name, and one that holds a comma or a closing parenthesis is rejected because the search would read it as filter syntax. Omit the field to search all authors rather than passing a blank string.`,
+        `Filter results to a specific author — useful for finding a user's posts on a topic. Takes one username per call. Matches the HN username exactly and is case-sensitive, so a re-cased name finds nothing. Trimmed, and one leading @ is dropped, so "@pg" searches pg; whitespace-only or bare "@" input is rejected, a name that still holds whitespace is rejected as a display name, and one that holds a comma or a closing parenthesis is rejected because the search would read it as filter syntax. Omit the field to search all authors.`,
       ),
     storyId: z
       .number()
@@ -931,12 +1085,7 @@ export const searchHn = tool('hn_search_content', {
       .min(0)
       .default(0)
       .describe('Page number for pagination (0-indexed), counted in pages of count results.'),
-    view: z
-      .enum(['full', 'compact'])
-      .default('full')
-      .describe(
-        'How much of each hit to return. "full" includes every field. "compact" omits the two body-text fields — `text` and `highlights.text` — which together can repeat a long comment twice per hit; everything else (id, type, title, url, domain, author, points, numComments, childCount, createdAt, indexUpdatedAt, storyTitle, storyId, parentId, storyUrl, title highlight, matchedWords) is unchanged. Use "compact" to scan many results, then pass a hit id to hn_get_thread to read the body you skipped.',
-      ),
+    view: viewInput,
   }),
   inputAliases: {
     limit: 'count',
@@ -984,7 +1133,7 @@ export const searchHn = tool('hn_search_content', {
       .string()
       .optional()
       .describe(
-        'Agent guidance, one string. It opens with the page state: the next page to request while more pages remain, the 1,000-hit ceiling on the last page of a search that matches more, the last valid page when the requested page is past the end, or the filters to relax when a first page comes back empty. Notes on the inputs follow it — among them what the query lost before searching (a URL prefix, a hyphen glued to punctuation), the other spelling of a URL to search too, the words and phrases Algolia excluded, and a count served at its per-call cap. Absent when none applies.',
+        'Agent guidance, one string. It opens with the page state: the next page to request while more pages remain, the 1,000-hit ceiling on the last page of a search that matches more, the last valid page when the requested page is past the end, or the filters to relax when a first page comes back empty. Notes on the inputs follow it — among them what the query lost before searching (a URL prefix, a hyphen glued to punctuation), the other spelling of a URL to search too, the words and phrases Algolia excluded, single-letter prefix exceptions, & or / compound tokenization advice, uppercase Boolean operators searched as required words, and a count served at its per-call cap. Absent when none applies.',
       ),
   },
   enrichmentTrailer: {
@@ -1099,6 +1248,7 @@ export const searchHn = tool('hn_search_content', {
       count,
       ...(prepared && { query: prepared.query }),
       ...(prepared?.urlAlone && { urlAlone: true }),
+      ...(prepared?.prefixNone && { prefixNone: true }),
       ...(searchIn && { searchIn }),
       ...(restrictSearchableAttributes && { restrictSearchableAttributes }),
     };
@@ -1123,7 +1273,12 @@ export const searchHn = tool('hn_search_content', {
       );
     }
 
-    const hits = result.hits.map((hit) => projectHit(hit, input.view === 'full'));
+    const view: SearchView =
+      input.view === 'compact' || input.view === 'excerpt' ? input.view : 'full';
+    if (view === 'excerpt') {
+      excerptViews.add(1, { [ATTR_MCP_TOOL_NAME]: 'hn_search_content' });
+    }
+    const hits = result.hits.map((hit) => projectHit(hit, view));
 
     ctx.log.info('Search completed', {
       query: params.query,
@@ -1156,7 +1311,7 @@ export const searchHn = tool('hn_search_content', {
         }),
         sort: params.sort,
         count: params.count,
-        view: params.view,
+        view,
       },
       totalHits,
       ...(totalHitsExact != null && { totalHitsExact }),
@@ -1167,6 +1322,8 @@ export const searchHn = tool('hn_search_content', {
     if (shown > 0 && page + 1 < totalPages) ctx.enrich.truncated({ shown, cap: params.count });
     const notice = composeSearchNotice({
       ...params,
+      booleanOperators: prepared?.booleanOperators,
+      compounds: prepared?.compounds,
       countOverCap,
       droppedHyphens: prepared?.droppedHyphens,
       droppedPrefix: prepared?.droppedPrefix,
@@ -1174,6 +1331,7 @@ export const searchHn = tool('hn_search_content', {
       excludedTerms:
         prepared && result.parsedQuery != null ? excludedTerms(result.parsedQuery) : undefined,
       otherSpelling: prepared?.otherSpelling,
+      prefixNone: prepared?.prefixNone,
       urlAlone: prepared?.urlAlone,
       shown,
       page,

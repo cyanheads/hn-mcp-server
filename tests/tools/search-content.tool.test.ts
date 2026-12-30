@@ -16,6 +16,21 @@ import type { AlgoliaResponse } from '@/services/hn/types.js';
 import { readCodeSpans } from '../helpers/code-spans.js';
 import { parseStrictLimits } from '../helpers/strict-limits.js';
 
+const { counted, registeredCounters } = vi.hoisted(() => ({
+  counted: [] as Array<{ name: string; value: number; attributes: unknown }>,
+  registeredCounters: [] as Array<{ name: string; description: string; unit?: string }>,
+}));
+
+vi.mock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@cyanheads/mcp-ts-core/utils')>()),
+  createCounter: (name: string, description: string, unit?: string) => {
+    registeredCounters.push({ name, description, ...(unit !== undefined && { unit }) });
+    return {
+      add: (value: number, attributes: unknown) => counted.push({ name, value, attributes }),
+    };
+  },
+}));
+
 vi.mock('@/services/hn/hn-service.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/services/hn/hn-service.js')>()),
   getHnService: vi.fn(),
@@ -99,6 +114,7 @@ const commentHit = {
 } as const;
 
 beforeEach(() => {
+  counted.length = 0;
   mockSearch.mockReset();
   vi.mocked(getHnService).mockReturnValue({ search: mockSearch } as never);
 });
@@ -1220,11 +1236,11 @@ function inputProperty(...path: string[]): SchemaNode {
 }
 
 // ---------------------------------------------------------------------------
-// #24 — blank-after-trim messages
+// #24 / #72 — blank-after-trim messages and empty optional fields
 // ---------------------------------------------------------------------------
 
 describe('hn_search_content blank-string messages', () => {
-  it.each(['', '   ', '\t\n'])('names the trimmed-blank query and the fix (%j)', async (query) => {
+  it.each(['   ', '\t\n'])('names the trimmed-blank query and the fix (%j)', async (query) => {
     const result = await callSearch({ query });
     const error = wireError(result);
 
@@ -1238,18 +1254,21 @@ describe('hn_search_content blank-string messages', () => {
     expect(mockSearch).not.toHaveBeenCalled();
   });
 
-  it.each(['', '   ', '@'])('names the trimmed-blank author and the fix (%j)', async (author) => {
-    const result = await callSearch({ query: 'rust', author });
-    const error = wireError(result);
-    const message =
-      'author: blank after trimming whitespace and a leading @ — omit author to search all authors.';
+  it.each(['   ', '@', ' @ '])(
+    'names the trimmed-blank author and the fix (%j)',
+    async (author) => {
+      const result = await callSearch({ query: 'rust', author });
+      const error = wireError(result);
+      const message =
+        'author: blank after trimming whitespace and a leading @ — omit author to search all authors.';
 
-    expect(error.data?.reason).toBe('invalid_arguments');
-    expect(error.data?.recovery?.hint).toBe(message);
-    expect(contentText(result)).toContain(message);
-    expect(contentText(result)).not.toContain('Too small');
-    expect(mockSearch).not.toHaveBeenCalled();
-  });
+      expect(error.data?.reason).toBe('invalid_arguments');
+      expect(error.data?.recovery?.hint).toBe(message);
+      expect(contentText(result)).toContain(message);
+      expect(contentText(result)).not.toContain('Too small');
+      expect(mockSearch).not.toHaveBeenCalled();
+    },
+  );
 
   it('still advertises minLength 1 on query, and on author a string with minLength 1 and no pattern', () => {
     const { type, minLength, pattern } = inputProperty('author') as SchemaNode & { type?: string };
@@ -1260,6 +1279,167 @@ describe('hn_search_content blank-string messages', () => {
       minLength: 1,
       pattern: undefined,
     });
+  });
+});
+
+describe('hn_search_content empty optional fields (#72)', () => {
+  const cases: Array<
+    [
+      string,
+      Record<string, unknown>,
+      {
+        dateRange?: Record<string, string>;
+        query?: string;
+        sort?: string;
+        tags?: string;
+        view?: string;
+      },
+    ]
+  > = [
+    ['query="" beside tags', { tags: 'story', query: '' }, { tags: 'story' }],
+    ['tags="" beside query', { query: 'rust', tags: '' }, { query: 'rust' }],
+    ['author="" beside tags', { tags: 'story', author: '' }, { tags: 'story' }],
+    [
+      'sort="" resolves to relevance',
+      { tags: 'story', sort: '' },
+      { tags: 'story', sort: 'relevance' },
+    ],
+    ['view="" resolves to full', { tags: 'story', view: '' }, { tags: 'story', view: 'full' }],
+    [
+      'dateRange.start="" keeps end',
+      { tags: 'story', dateRange: { start: '', end: '2020' } },
+      { tags: 'story', dateRange: { end: '2020-01-01T00:00:00Z' } },
+    ],
+    [
+      'dateRange.start="" with end alone',
+      { dateRange: { start: '', end: '2020' } },
+      { dateRange: { end: '2020-01-01T00:00:00Z' } },
+    ],
+    [
+      'dateRange.end="" keeps start',
+      { tags: 'story', dateRange: { start: '2020', end: '' } },
+      { tags: 'story', dateRange: { start: '2020-01-01T00:00:00Z' } },
+    ],
+    [
+      'all optional blanks beside query',
+      { query: 'rust', tags: '', author: '', sort: '', view: '' },
+      { query: 'rust', sort: 'relevance', view: 'full' },
+    ],
+    ['alias type="" beside query', { query: 'rust', type: '' }, { query: 'rust' }],
+  ];
+
+  it.each(cases)('reads exact "" as omitted for %s', async (_label, input, expected) => {
+    mockSearch.mockResolvedValue(
+      algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery: 'rust' }),
+    );
+
+    const sc = structured(await callSearch(input));
+
+    expect(mockSearch).toHaveBeenCalledTimes(1);
+    const forwarded = mockSearch.mock.calls[0]![0] as Record<string, unknown>;
+    if ('query' in expected) {
+      expect(forwarded.query).toBe(expected.query);
+      expect(sc.query).toBe(expected.query);
+    } else {
+      expect(forwarded.query).toBeUndefined();
+      expect(sc).not.toHaveProperty('query');
+    }
+    const criteria = sc.criteria as Record<string, unknown>;
+    if ('tags' in expected) expect(criteria.tags).toBe(expected.tags);
+    else expect(criteria).not.toHaveProperty('tags');
+    expect(criteria).not.toHaveProperty('author');
+    expect(criteria.sort).toBe(expected.sort ?? 'relevance');
+    expect(criteria.view).toBe(expected.view ?? 'full');
+    if ('dateRange' in expected) expect(criteria.dateRange).toStrictEqual(expected.dateRange);
+    else expect(criteria).not.toHaveProperty('dateRange');
+  });
+
+  it('fails query="" alone with missing_query_or_filter on both surfaces', async () => {
+    const result = await callSearch({ query: '' });
+    const error = wireError(result);
+
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data?.reason).toBe('missing_query_or_filter');
+    expect(contentText(result)).toContain('missing_query_or_filter');
+    expect(mockSearch).not.toHaveBeenCalled();
+  });
+
+  it('fails query="" with searchIn as search_in_requires_query on both surfaces', async () => {
+    const result = await callSearch({ query: '', searchIn: ['title'] });
+    const error = wireError(result);
+
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data?.reason).toBe('search_in_requires_query');
+    expect(contentText(result)).toContain('search_in_requires_query');
+    expect(mockSearch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['both bounds "" beside tags', { tags: 'story', dateRange: { start: '', end: '' } }],
+    ['only end "" beside query', { query: 'rust', dateRange: { end: '' } }],
+    ['only start "" beside query', { query: 'rust', dateRange: { start: '' } }],
+  ])('fails %s with invalid_date_range on both surfaces', async (_label, input) => {
+    const result = await callSearch(input);
+    const error = wireError(result);
+
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data?.reason).toBe('invalid_date_range');
+    expect(contentText(result)).toContain('invalid_date_range');
+    expect(mockSearch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['whitespace query', { tags: 'story', query: '   ' }],
+    ['tab/newline query', { tags: 'story', query: '\t\n' }],
+    ['whitespace author', { tags: 'story', author: '   ' }],
+    ['bare @ author', { tags: 'story', author: '@' }],
+    ['padded @ author', { tags: 'story', author: ' @ ' }],
+    ['whitespace tags', { query: 'rust', tags: '   ' }],
+    ['whitespace sort', { tags: 'story', sort: '   ' }],
+    ['whitespace view', { tags: 'story', view: '   ' }],
+    ['whitespace dateRange.start', { tags: 'story', dateRange: { start: '   ', end: '2020' } }],
+    ['whitespace dateRange.end', { tags: 'story', dateRange: { start: '2020', end: '   ' } }],
+    ['blank element in searchIn', { query: 'rust', searchIn: [''] }],
+    ['calendar-invalid date', { tags: 'story', dateRange: { start: '2024-02-30' } }],
+    ['non-ISO date', { tags: 'story', dateRange: { end: 'May 5 2024' } }],
+  ])('still rejects %s with invalid_arguments', async (_label, input) => {
+    const result = await callSearch(input);
+    const error = wireError(result);
+
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data?.reason).toBe('invalid_arguments');
+    expect(mockSearch).not.toHaveBeenCalled();
+  });
+
+  it('keeps the advertised inputSchema unchanged without blank-string unions', () => {
+    const schema = z.toJSONSchema(searchHn.input, { io: 'input' }) as {
+      properties: Record<string, Record<string, unknown>>;
+    };
+    expect(schema.properties.query).toMatchObject({ type: 'string', minLength: 1 });
+    expect(schema.properties.author).toMatchObject({ type: 'string', minLength: 1 });
+    expect(schema.properties.tags).toMatchObject({
+      type: 'string',
+      enum: ['story', 'comment', 'poll', 'job', 'ask_hn', 'show_hn', 'launch_hn', 'front_page'],
+    });
+    expect(schema.properties.sort).toMatchObject({
+      type: 'string',
+      enum: ['relevance', 'date'],
+      default: 'relevance',
+    });
+    expect(schema.properties.view).toMatchObject({
+      type: 'string',
+      enum: ['full', 'compact', 'excerpt'],
+      default: 'full',
+    });
+    const dateProps = (
+      schema.properties.dateRange as { properties: Record<string, Record<string, unknown>> }
+    ).properties;
+    expect(dateProps.start).toMatchObject({ type: 'string', pattern: expect.any(String) });
+    expect(dateProps.end).toMatchObject({ type: 'string', pattern: expect.any(String) });
+    for (const key of ['query', 'author', 'tags', 'sort', 'view']) {
+      expect(schema.properties[key]).not.toHaveProperty('anyOf');
+      expect(schema.properties[key]).not.toHaveProperty('oneOf');
+    }
   });
 });
 
@@ -1300,13 +1480,25 @@ describe('hn_search_content dateRange validation', () => {
     '2024-05-05T10:00:60',
     '2024-05-05T10:00+24:00',
     '2024-05-05 10:00',
-    '',
   ])('rejects the non-ISO or calendar-invalid value %j at the schema', async (value) => {
     expect(() => searchHn.input.parse({ query: 'x', dateRange: { start: value } })).toThrow();
     expect(() => searchHn.input.parse({ query: 'x', dateRange: { end: value } })).toThrow();
 
     const result = await callSearch({ query: 'x', dateRange: { end: value } });
-    expect(wireError(result).code).toBe(JsonRpcErrorCode.InvalidParams);
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data?.reason).toBe('invalid_arguments');
+    expect(mockSearch).not.toHaveBeenCalled();
+  });
+
+  it('keeps rejecting empty date bounds at the raw Zod schema while reading them as omitted through the tool contract', async () => {
+    expect(() => searchHn.input.parse({ query: 'x', dateRange: { start: '' } })).toThrow();
+    expect(() => searchHn.input.parse({ query: 'x', dateRange: { end: '' } })).toThrow();
+
+    const result = await callSearch({ query: 'x', dateRange: { end: '' } });
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data?.reason).toBe('invalid_date_range');
     expect(mockSearch).not.toHaveBeenCalled();
   });
 
@@ -1339,9 +1531,9 @@ describe('hn_search_content dateRange validation', () => {
     expect(mockSearch).not.toHaveBeenCalled();
   });
 
-  it('treats form-client blank bounds as invalid input, not as an empty range', async () => {
+  it('reads form-client blank bounds as omitted, failing an empty range with invalid_date_range', async () => {
     const result = await callSearch({ query: 'rust', dateRange: { start: '', end: '' } });
-    expect(wireError(result).data?.reason).toBe('invalid_arguments');
+    expect(wireError(result).data?.reason).toBe('invalid_date_range');
     expect(mockSearch).not.toHaveBeenCalled();
   });
 
@@ -1836,7 +2028,10 @@ describe('hn_search_content pagination notices', () => {
     const notice = structured(result).notice as string;
 
     expect(notice).toBe(
-      'Showing 50 of 1000 hits (page 3 of 20). Pass count: 50, page: 4 for more.',
+      joined(
+        'Showing 50 of 1000 hits (page 3 of 20). Pass count: 50, page: 4 for more.',
+        PREFIX_NONE_SENTENCE,
+      ),
     );
   });
 
@@ -1853,7 +2048,10 @@ describe('hn_search_content pagination notices', () => {
     expect(sc).not.toHaveProperty('shown');
     expect(sc).not.toHaveProperty('cap');
     expect(sc.notice).toBe(
-      'Page 19 is the last page Algolia serves: a search returns at most 1,000 of its matches, and this one matches 2261745. Split it into narrower dateRange windows to reach the rest.',
+      joined(
+        'Page 19 is the last page Algolia serves: a search returns at most 1,000 of its matches, and this one matches 2261745. Split it into narrower dateRange windows to reach the rest.',
+        PREFIX_NONE_SENTENCE,
+      ),
     );
     expect(contentText(result)).toContain(sc.notice as string);
     expect(contentText(result)).not.toContain('capped');
@@ -2174,6 +2372,16 @@ const hyphenSentence = (span: string) =>
   `The hyphen in ${span} was dropped from the query, so the word after it is searched for; to exclude a word, put a space before its -.`;
 const hyphensSentence = (spans: string) =>
   `The hyphens in ${spans} were dropped from the query, so the word after each is searched for; to exclude a word, put a space before its -.`;
+const PREFIX_NONE_SENTENCE =
+  'Prefix matching was turned off for this search because the query ends in a single letter, so it matches that letter as a word rather than every word starting with it; typo tolerance stayed on.';
+const compoundNoticeSentence = (spans: string, sep: string, quoted: string, plural = false) =>
+  `Algolia splits ${spans} on ${sep} and matches ${plural ? 'their' : 'its'} parts anywhere in the record rather than adjacent; quote ${plural ? 'them' : 'it'} as ${quoted} to match those words as a phrase (punctuation is still not matched literally).`;
+const OR_NOTICE_SENTENCE =
+  'Algolia has no Boolean operators, so `OR` was searched as a required word; run one search per alternative instead.';
+const AND_NOTICE_SENTENCE =
+  'Algolia has no Boolean operators, so `AND` was searched as a required word; omit it instead, since every term is already required.';
+const NOT_NOTICE_SENTENCE =
+  'Algolia has no Boolean operators, so `NOT` was searched as a required word; put `-` directly before the word to exclude instead.';
 const exclusionSentence = (span: string, quoted: string) =>
   `Algolia excluded ${span} from the search, so no hit contains the word or phrase after the -; to search for it instead, quote it as ${quoted}.`;
 const exclusionsSentence = (spans: string, quoted: string) =>
@@ -2196,6 +2404,9 @@ describe('composeSearchNotice', () => {
     urlAlone: true,
     otherSpelling: 'example.com/%C3%BC',
     droppedHyphens: [{ excerpt: '/-a', index: 11 }],
+    prefixNone: true,
+    compounds: ['AT&T'],
+    booleanOperators: ['OR'] as const,
     excludedTerms: ['-rf'],
     tags: 'front_page',
     author: 'someone',
@@ -2205,10 +2416,13 @@ describe('composeSearchNotice', () => {
     count: 5,
   };
 
-  /** The other spelling, dropped hyphen, and exclusion sentences, which every page carries after the dropped prefix. */
+  /** The query-level sentences in exact composition order after droppedPrefix (and fragment hint). */
   const queryRewrites = [
     otherSpellingSentence('`example.com/%C3%BC`'),
     hyphenSentence('`/-a`'),
+    PREFIX_NONE_SENTENCE,
+    compoundNoticeSentence('`AT&T`', '&', '`"AT&T"`'),
+    OR_NOTICE_SENTENCE,
     exclusionSentence('`-rf`', '`"-rf"`'),
   ];
 
@@ -2381,6 +2595,50 @@ describe('composeSearchNotice', () => {
       }),
     ).toBe(
       'Page 2 is past the last page of results (5 hits across 1 page). Pass page: 0 for that page.',
+    );
+  });
+
+  it('formats compound advice for &, /, and mixed separators', () => {
+    const base = { count: 10, shown: 1, page: 0, totalHits: 1, totalPages: 1 };
+    expect(composeSearchNotice({ ...base, query: 'AT&T', compounds: ['AT&T'] })).toBe(
+      compoundNoticeSentence('`AT&T`', '&', '`"AT&T"`'),
+    );
+    expect(composeSearchNotice({ ...base, query: 'I/O', compounds: ['I/O'] })).toBe(
+      compoundNoticeSentence('`I/O`', '/', '`"I/O"`'),
+    );
+    expect(composeSearchNotice({ ...base, query: 'AT&T I/O', compounds: ['AT&T', 'I/O'] })).toBe(
+      compoundNoticeSentence('`AT&T` and `I/O`', '& and /', '`"AT&T"` and `"I/O"`', true),
+    );
+  });
+
+  it('formats Boolean operator notices for single and combined operators', () => {
+    const base = { count: 10, shown: 1, page: 0, totalHits: 1, totalPages: 1 };
+    expect(composeSearchNotice({ ...base, query: 'a OR b', booleanOperators: ['OR'] })).toBe(
+      OR_NOTICE_SENTENCE,
+    );
+    expect(composeSearchNotice({ ...base, query: 'a AND b', booleanOperators: ['AND'] })).toBe(
+      AND_NOTICE_SENTENCE,
+    );
+    expect(composeSearchNotice({ ...base, query: 'NOT b', booleanOperators: ['NOT'] })).toBe(
+      NOT_NOTICE_SENTENCE,
+    );
+    expect(
+      composeSearchNotice({
+        ...base,
+        query: 'rust AND NOT zig',
+        booleanOperators: ['AND', 'NOT'],
+      }),
+    ).toBe(
+      'Algolia has no Boolean operators, so `AND` and `NOT` were searched as required words; for `AND`, omit it (every term is already required); for `NOT`, put `-` directly before the word to exclude.',
+    );
+    expect(
+      composeSearchNotice({
+        ...base,
+        query: 'a OR b AND NOT c',
+        booleanOperators: ['OR', 'AND', 'NOT'],
+      }),
+    ).toBe(
+      'Algolia has no Boolean operators, so `OR`, `AND`, and `NOT` were searched as required words; for `OR`, run one search per alternative; for `AND`, omit it (every term is already required); for `NOT`, put `-` directly before the word to exclude.',
     );
   });
 });
@@ -2679,7 +2937,7 @@ describe('hn_search_content URL queries', () => {
     );
   });
 
-  it.each(['https://x.com is down', 'http server rust', 'HTTP/2', 'https://', 'www.'])(
+  it.each(['https://x.com is down', 'http server rust', 'https://', 'www.'])(
     'searches %j as typed, with no rewrite notice',
     async (query) => {
       mockSearch.mockResolvedValue(algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1 }));
@@ -2695,6 +2953,22 @@ describe('hn_search_content URL queries', () => {
       expect(sc).not.toHaveProperty('notice');
     },
   );
+
+  it('searches "HTTP/2" as typed without URL rewriting, emitting compound advice only', async () => {
+    mockSearch.mockResolvedValue(
+      algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery: 'http 2' }),
+    );
+
+    const sc = structured(await callSearch({ query: 'HTTP/2' }));
+
+    expect(mockSearch).toHaveBeenCalledWith(
+      expect.objectContaining({ query: 'HTTP/2' }),
+      expect.anything(),
+    );
+    expect(mockSearch.mock.calls[0]![0]).not.toHaveProperty('urlAlone');
+    expect(sc.query).toBe('HTTP/2');
+    expect(sc.notice).toBe(compoundNoticeSentence('`HTTP/2`', '/', '`"HTTP/2"`'));
+  });
 
   it('adds the fragment and tracking-parameter hint to a zero-hit first page, after the page state', async () => {
     mockSearch.mockResolvedValue(algoliaResponse());
@@ -3151,7 +3425,9 @@ describe('hn_search_content query preparation', () => {
       const result = await callSearch({ query: 'x`-y' });
 
       expect(sentQuery()).toBe('x`y');
-      expect(structured(result).notice).toBe(hyphenSentence('`` `-y ``'));
+      expect(structured(result).notice).toBe(
+        joined(hyphenSentence('`` `-y ``'), PREFIX_NONE_SENTENCE),
+      );
       expect(noticeSpans(result)).toEqual(['`-y']);
     });
 
@@ -3375,6 +3651,410 @@ describe('hn_search_content query preparation', () => {
     });
   });
 
+  describe('single-letter prefix exception and & / / compounds (#96)', () => {
+    it.each([
+      ['C', 'c', false],
+      ['Plan B', 'plan b', false],
+      ['AT&T', 'at t', true],
+      ['I/O', 'i o', true],
+      ['M&A', 'm a', true],
+      ['A/B', 'a b', true],
+      ['USB-C', '"usb c"', false],
+      ['Objective-C', '"objective c"', false],
+      ['rust -c d', 'rust -c d', false],
+      ['foo & b', 'foo b', false],
+    ])(
+      'forwards prefixNone: true and emits prefix notice for %j',
+      async (query, parsedQuery, hasCompound) => {
+        mockSearch.mockResolvedValue(
+          algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery }),
+        );
+
+        const result = await callSearch({ query, tags: 'story' });
+        const sc = structured(result);
+
+        expect(mockSearch).toHaveBeenCalledWith(
+          expect.objectContaining({ query, prefixNone: true }),
+          expect.anything(),
+        );
+        expect(sc.criteria).not.toHaveProperty('prefixNone');
+        expect(sc.notice).toContain(PREFIX_NONE_SENTENCE);
+        expect(contentText(result)).toContain(`> ${sc.notice}`);
+        if (hasCompound) {
+          const sep = query.includes('&') ? '&' : '/';
+          expect(sc.notice).toContain(
+            compoundNoticeSentence(`\`${query}\``, sep, `\`"${query}"\``),
+          );
+          expect(noticeSpans(result)).toEqual([query, `"${query}"`]);
+        }
+      },
+    );
+
+    it.each([
+      ['S&P 500', 's p 500', 'S&P', '&'],
+      ['A/B testing', 'a b testing', 'A/B', '/'],
+      ['AT&T!', 'at t', 'AT&T', '&'],
+      ['24/7', '24 7', '24/7', '/'],
+    ])(
+      'emits compound advice without prefixNone for %j',
+      async (query, parsedQuery, compound, sep) => {
+        mockSearch.mockResolvedValue(
+          algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery }),
+        );
+
+        const result = await callSearch({ query, tags: 'story' });
+        const sc = structured(result);
+
+        expect(mockSearch.mock.calls[0]![0]).not.toHaveProperty('prefixNone');
+        expect(sc.notice).toBe(compoundNoticeSentence(`\`${compound}\``, sep, `\`"${compound}"\``));
+        expect(noticeSpans(result)).toEqual([compound, `"${compound}"`]);
+      },
+    );
+
+    it.each([
+      ['GPT-4', '"gpt 4"'],
+      ['c++', '"c + +"'],
+      ['c#', '"c #"'],
+      ['F#', '"f #"'],
+      ['é', 'e'],
+      ['CI/CD', 'ci cd'],
+      ['TCP/IP', 'tcp ip'],
+      ['AND/OR', 'and or'],
+      ['rust -c', 'rust -c'],
+      ['C -rust', 'c -rust'],
+      ["don't", 'dont'],
+      ['don’t', 'dont'],
+      ['Plan B?', 'plan b'],
+      ['C.', '"c ."'],
+      ['"C"', 'c'],
+      ['"AT&T"', '"at t"'],
+      ['“AT&T”', '"at t"'],
+      ['-I/O', '-i o'],
+    ])('emits no #96 behavior for %j', async (query, parsedQuery) => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery }),
+      );
+
+      const sc = structured(await callSearch({ query, tags: 'story' }));
+
+      expect(mockSearch.mock.calls[0]![0]).not.toHaveProperty('prefixNone');
+      if (typeof sc.notice === 'string') {
+        expect(sc.notice).not.toContain(PREFIX_NONE_SENTENCE);
+        expect(sc.notice).not.toContain('Algolia splits ');
+      }
+    });
+
+    it('sends queryType=prefixNone without disabling typoTolerance through the real service on both sort modes in 1 request each', async () => {
+      const { HnService: RealHnService } = await vi.importActual<
+        typeof import('@/services/hn/hn-service.js')
+      >('@/services/hn/hn-service.js');
+      vi.mocked(getHnService).mockReturnValue(new RealHnService(1));
+      const requests: URL[] = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string | URL) => {
+          requests.push(new URL(url));
+          return Response.json(
+            algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery: 'at t' }),
+          );
+        }),
+      );
+
+      try {
+        await callSearch({
+          query: 'AT&T',
+          searchIn: ['title'],
+          tags: 'story',
+          sort: 'relevance',
+        });
+        await callSearch({
+          query: 'AT&T',
+          tags: 'story',
+          sort: 'date',
+        });
+        await callSearch({
+          query: 'https://example.com/a',
+          tags: 'story',
+          sort: 'relevance',
+        });
+
+        expect(requests).toHaveLength(3);
+        expect(requests[0]!.pathname).toBe('/api/v1/search');
+        expect(requests[0]!.searchParams.get('queryType')).toBe('prefixNone');
+        expect(requests[0]!.searchParams.has('typoTolerance')).toBe(false);
+        expect(requests[0]!.searchParams.get('restrictSearchableAttributes')).toBe('title');
+
+        expect(requests[1]!.pathname).toBe('/api/v1/search_by_date');
+        expect(requests[1]!.searchParams.get('queryType')).toBe('prefixNone');
+        expect(requests[1]!.searchParams.has('typoTolerance')).toBe(false);
+
+        expect(requests[2]!.searchParams.get('queryType')).toBe('prefixNone');
+        expect(requests[2]!.searchParams.get('typoTolerance')).toBe('false');
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+  });
+
+  describe('Boolean operators (#97)', () => {
+    it.each([
+      ['rust OR go', 'rust or go', OR_NOTICE_SENTENCE, ['OR']],
+      ['rust AND zig', 'rust and zig', AND_NOTICE_SENTENCE, ['AND']],
+      ['NOT zig', 'not zig', NOT_NOTICE_SENTENCE, ['NOT', '-']],
+      ['NOT "zig"', 'not zig', NOT_NOTICE_SENTENCE, ['NOT', '-']],
+      ['rust NOT zig', 'rust not zig', NOT_NOTICE_SENTENCE, ['NOT', '-']],
+      ['"rust" OR "go"', 'rust or go', OR_NOTICE_SENTENCE, ['OR']],
+      ['rust OR go OR zig', 'rust or go or zig', OR_NOTICE_SENTENCE, ['OR']],
+      [
+        'rust AND NOT zig',
+        'rust and not zig',
+        'Algolia has no Boolean operators, so `AND` and `NOT` were searched as required words; for `AND`, omit it (every term is already required); for `NOT`, put `-` directly before the word to exclude.',
+        ['AND', 'NOT', 'AND', 'NOT', '-'],
+      ],
+    ])(
+      'sends %j unchanged and emits the Boolean operator notice on both surfaces',
+      async (query, parsedQuery, expectedNotice, expectedSpans) => {
+        mockSearch.mockResolvedValue(
+          algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery }),
+        );
+
+        const result = await callSearch({ query, tags: 'story' });
+        const sc = structured(result);
+
+        expect(sentQuery()).toBe(query);
+        expect(sc.query).toBe(query);
+        expect(mockSearch).toHaveBeenCalledTimes(1);
+        expect(sc.notice).toBe(expectedNotice);
+        expect(noticeSpans(result)).toEqual(expectedSpans);
+      },
+    );
+
+    it('composes NOT before excludedTerms for rust NOT -zig', async () => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery: 'rust not -zig' }),
+      );
+
+      const result = await callSearch({ query: 'rust NOT -zig', tags: 'story' });
+      const sc = structured(result);
+
+      expect(sentQuery()).toBe('rust NOT -zig');
+      expect(sc.notice).toBe(joined(NOT_NOTICE_SENTENCE, exclusionSentence('`-zig`', '`"-zig"`')));
+      expect(noticeSpans(result)).toEqual(['NOT', '-', '-zig', '"-zig"']);
+    });
+
+    it.each([
+      ['rust or go', 'rust or go'],
+      ['"rust OR go"', '"rust or go"'],
+      ['“rust OR go”', '"rust or go"'],
+      ['Portland OR', 'portland or'],
+      ['OR gate', 'or gate'],
+      ['AND gate', 'and gate'],
+      ['rust -NOT', 'rust -not'],
+      ['AND/OR', 'and or'],
+      ['rust | go', 'rust go'],
+      ['https://example.com/OR/test', '"example . com" or test'],
+    ])('emits no Boolean operator notice for %j', async (query, parsedQuery) => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery }),
+      );
+
+      const sc = structured(await callSearch({ query, tags: 'story' }));
+      if (typeof sc.notice === 'string') {
+        expect(sc.notice).not.toContain('Boolean operators');
+      }
+    });
+  });
+
+  describe('composition across #72, #96, #97, and existing notices', () => {
+    it('composes prefixNone and OR for C OR D', async () => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery: 'c or d' }),
+      );
+
+      const result = await callSearch({ query: 'C OR D', tags: 'story' });
+      const sc = structured(result);
+
+      expect(mockSearch).toHaveBeenCalledWith(
+        expect.objectContaining({ query: 'C OR D', prefixNone: true }),
+        expect.anything(),
+      );
+      expect(sc.notice).toBe(joined(PREFIX_NONE_SENTENCE, OR_NOTICE_SENTENCE));
+      expect(noticeSpans(result)).toEqual(['OR']);
+    });
+
+    it('composes compound advice and OR for AT&T OR Verizon', async () => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({
+          hits: [storyHit],
+          nbHits: 1,
+          nbPages: 1,
+          parsedQuery: 'at t or verizon',
+        }),
+      );
+
+      const result = await callSearch({ query: 'AT&T OR Verizon', tags: 'story' });
+      const sc = structured(result);
+
+      expect(mockSearch.mock.calls[0]![0]).not.toHaveProperty('prefixNone');
+      expect(sc.notice).toBe(
+        joined(compoundNoticeSentence('`AT&T`', '&', '`"AT&T"`'), OR_NOTICE_SENTENCE),
+      );
+      expect(noticeSpans(result)).toEqual(['AT&T', '"AT&T"', 'OR']);
+    });
+
+    it('maps typographic quotes before #96/#97 for “AT&T” OR C', async () => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery: '"at t" or c' }),
+      );
+
+      const result = await callSearch({ query: '“AT&T” OR C', tags: 'story' });
+      const sc = structured(result);
+
+      expect(sentQuery()).toBe('"AT&T" OR C');
+      expect(mockSearch).toHaveBeenCalledWith(
+        expect.objectContaining({ query: '"AT&T" OR C', prefixNone: true }),
+        expect.anything(),
+      );
+      expect(sc.notice).toBe(joined(PREFIX_NONE_SENTENCE, OR_NOTICE_SENTENCE));
+      expect(noticeSpans(result)).toEqual(['OR']);
+    });
+
+    it('orders compound advice before excludedTerms for AT&T -Verizon', async () => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({
+          hits: [storyHit],
+          nbHits: 1,
+          nbPages: 1,
+          parsedQuery: 'at t -verizon',
+        }),
+      );
+
+      const result = await callSearch({ query: 'AT&T -Verizon', tags: 'story' });
+      const sc = structured(result);
+
+      expect(sc.notice).toBe(
+        joined(
+          compoundNoticeSentence('`AT&T`', '&', '`"AT&T"`'),
+          exclusionSentence('`-verizon`', '`"-verizon"`'),
+        ),
+      );
+      expect(noticeSpans(result)).toEqual(['AT&T', '"AT&T"', '-verizon', '"-verizon"']);
+    });
+
+    it('orders prefixNone before excludedTerms for rust -c d', async () => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery: 'rust -c d' }),
+      );
+
+      const result = await callSearch({ query: 'rust -c d', tags: 'story' });
+      const sc = structured(result);
+
+      expect(mockSearch).toHaveBeenCalledWith(
+        expect.objectContaining({ query: 'rust -c d', prefixNone: true }),
+        expect.anything(),
+      );
+      expect(sc.notice).toBe(joined(PREFIX_NONE_SENTENCE, exclusionSentence('`-c`', '`"-c"`')));
+      expect(noticeSpans(result)).toEqual(['-c', '"-c"']);
+    });
+
+    it('orders droppedHyphens -> prefixNone -> Boolean operators for x=-a OR b', async () => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery: 'x a or b' }),
+      );
+
+      const result = await callSearch({ query: 'x=-a OR b', tags: 'story' });
+      const sc = structured(result);
+
+      expect(sentQuery()).toBe('x=a OR b');
+      expect(mockSearch).toHaveBeenCalledWith(
+        expect.objectContaining({ query: 'x=a OR b', prefixNone: true }),
+        expect.anything(),
+      );
+      expect(sc.notice).toBe(
+        joined(hyphenSentence('`=-a`'), PREFIX_NONE_SENTENCE, OR_NOTICE_SENTENCE),
+      );
+      expect(noticeSpans(result)).toEqual(['=-a', 'OR']);
+    });
+
+    it('suppresses #96 and #97 on urlAlone even when path has /OR/C', async () => {
+      mockSearch.mockResolvedValue(
+        algoliaResponse({
+          hits: [storyHit],
+          nbHits: 1,
+          nbPages: 1,
+          parsedQuery: '"example . com" or c',
+        }),
+      );
+
+      const result = await callSearch({ query: 'https://example.com/OR/C', tags: 'story' });
+      const sc = structured(result);
+
+      expect(mockSearch).toHaveBeenCalledWith(
+        expect.objectContaining({ query: 'example.com/OR/C', urlAlone: true }),
+        expect.anything(),
+      );
+      expect(mockSearch.mock.calls[0]![0]).not.toHaveProperty('prefixNone');
+      expect(sc.notice).toBe(droppedSentence('https://'));
+    });
+
+    it('composes #72 blank optional fields with #96/#97 and boundary notices (empty, cap, past end)', async () => {
+      // Empty first page + #72 blank optional fields + #96 + #97
+      mockSearch.mockResolvedValueOnce(algoliaResponse({ parsedQuery: 'at t or c' }));
+      const emptyRes = await callSearch({
+        query: 'AT&T OR C',
+        tags: '',
+        author: '',
+        sort: '',
+        view: '',
+      });
+      expect(structured(emptyRes).notice).toBe(
+        joined(
+          'Try broader keywords or different terms.',
+          PREFIX_NONE_SENTENCE,
+          compoundNoticeSentence('`AT&T`', '&', '`"AT&T"`'),
+          OR_NOTICE_SENTENCE,
+        ),
+      );
+
+      // Over-cap count + #96 + #97
+      mockSearch.mockResolvedValueOnce(
+        algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery: 'c or d' }),
+      );
+      const capRes = await callSearch({ query: 'C OR D', count: 1500 });
+      expect(structured(capRes).notice).toBe(
+        joined(
+          PREFIX_NONE_SENTENCE,
+          OR_NOTICE_SENTENCE,
+          'count 1500 is above the per-call cap of 1000, so this call served count: 1000.',
+        ),
+      );
+
+      // Query right at the 512-byte limit with #96 + #97
+      const maxByteQuery = `${'a'.repeat(507)} OR b`;
+      expect(new TextEncoder().encode(maxByteQuery).byteLength).toBe(512);
+      mockSearch.mockResolvedValueOnce(
+        algoliaResponse({ hits: [storyHit], nbHits: 1, nbPages: 1, parsedQuery: 'x or b' }),
+      );
+      const maxRes = await callSearch({ query: maxByteQuery });
+      expect(mockSearch).toHaveBeenLastCalledWith(
+        expect.objectContaining({ query: maxByteQuery, prefixNone: true }),
+        expect.anything(),
+      );
+      expect(structured(maxRes).notice).toBe(joined(PREFIX_NONE_SENTENCE, OR_NOTICE_SENTENCE));
+
+      // Past the 1,000-hit ceiling (no parsedQuery from Algolia) still carries #96/#97 notices
+      mockSearch.mockResolvedValueOnce(algoliaResponse({ page: 150 }));
+      const pastRes = await callSearch({ query: 'AT&T OR Verizon', page: 150 });
+      expect(structured(pastRes).notice).toBe(
+        joined(
+          'Page 150 is past the last page Algolia serves for this search (at most 1,000 hits per search), where totalHits and totalPages read 0. Pass page: 0 to start over; if that also returns nothing, the search itself matches nothing.',
+          compoundNoticeSentence('`AT&T`', '&', '`"AT&T"`'),
+          OR_NOTICE_SENTENCE,
+        ),
+      );
+    });
+  });
+
   it('describes every rewrite on the query input and the query output', () => {
     const input = inputProperty('query').description!;
     const output = (searchHn.output.shape.query as z.ZodType).description!;
@@ -3392,12 +4072,16 @@ describe('hn_search_content query preparation', () => {
     expect(input).toContain(
       'its escapes of them decoded, or else its non-ASCII characters percent-encoded, and its parentheses only when it holds no non-ASCII character — unless that spelling would be too long to search',
     );
+    expect(input).toContain('whitespace-only input is rejected (an empty string reads as omitted)');
+    expect(input).toContain('single unquoted positive ASCII letter');
+    expect(input).toContain('Algolia splits & and / compounds');
+    expect(input).toContain('Algolia has no Boolean operators: uppercase OR, AND, and NOT');
     expect(output).toContain(
       'paired typographic double quotes outside a URL that neither sit inside nor enclose a straight-quoted phrase as "',
     );
     expect(output).toContain('each - glued to punctuation dropped');
     expect(searchHn.enrichment!.notice!.description).toContain(
-      'what the query lost before searching (a URL prefix, a hyphen glued to punctuation), the other spelling of a URL to search too, the words and phrases Algolia excluded',
+      'what the query lost before searching (a URL prefix, a hyphen glued to punctuation), the other spelling of a URL to search too, the words and phrases Algolia excluded, single-letter prefix exceptions, & or / compound tokenization advice, uppercase Boolean operators searched as required words',
     );
   });
 });
@@ -3699,7 +4383,7 @@ describe('hn_search_content author casing', () => {
 
   it('describes the @ strip and the display-name rejection on author and criteria.author', () => {
     expect(inputProperty('author').description).toBe(
-      'Filter results to a specific author — useful for finding a user\'s posts on a topic. Takes one username per call. Matches the HN username exactly and is case-sensitive, so a re-cased name finds nothing. Trimmed, and one leading @ is dropped, so "@pg" searches pg; a name that still holds whitespace is rejected as a display name, and one that holds a comma or a closing parenthesis is rejected because the search would read it as filter syntax. Omit the field to search all authors rather than passing a blank string.',
+      'Filter results to a specific author — useful for finding a user\'s posts on a topic. Takes one username per call. Matches the HN username exactly and is case-sensitive, so a re-cased name finds nothing. Trimmed, and one leading @ is dropped, so "@pg" searches pg; whitespace-only or bare "@" input is rejected, a name that still holds whitespace is rejected as a display name, and one that holds a comma or a closing parenthesis is rejected because the search would read it as filter syntax. Omit the field to search all authors.',
     );
     const criteria = z.toJSONSchema(searchHn.enrichment!.criteria!) as SchemaNode;
     expect(criteria.properties?.author?.description).toBe(
@@ -5272,6 +5956,7 @@ describe('hn_search_content pages of long bodies', () => {
       'parentId',
       'storyUrl',
       'text',
+      'excerpt',
       'highlights',
     ]);
     expect(Object.keys(searchHn.enrichment!)).toStrictEqual([
@@ -5311,7 +5996,7 @@ describe('hn_search_content highlight absence', () => {
 
   it('reads an absent body highlight as Algolia returning none, not as a body without the terms', () => {
     expect(highlightsSchema().properties?.text?.description).toBe(
-      'The matched body in full, not a snippet (comment_text or story_text), HTML stripped, with matched terms wrapped in `<em>…</em>` — the same text as `text` plus its markers, so italics come back as `*…*` here too, indistinguishable from asterisks typed in the text. A literal `<em>` typed into the body is indistinguishable from a marker. Absent when Algolia returned no highlight for the body, which does not mean the body lacks the query terms: Algolia leaves some bodies that hold every term unhighlighted. Always absent under view "compact", where matchedWords still lists the matched terms.',
+      'The matched body in full, not a snippet (comment_text or story_text), HTML stripped, with matched terms wrapped in `<em>…</em>` — the same text as `text` plus its markers, so italics come back as `*…*` here too, indistinguishable from asterisks typed in the text. A literal `<em>` typed into the body is indistinguishable from a marker. Absent when Algolia returned no highlight for the body, which does not mean the body lacks the query terms: Algolia leaves some bodies that hold every term unhighlighted. Always absent under view "compact" and view "excerpt", where matchedWords still lists the matched terms.',
     );
   });
 
@@ -6277,10 +6962,11 @@ describe('hn_search_content — Algolia 403 and HTTP 408 classification (#93)', 
       upstream: 'Algolia',
       status: 403,
       reason: 'upstream_rate_limited',
-      retryAfter: '30',
+      retryAfter: 30,
       retryable: true,
     });
     expect(text).toContain('retry after 30 seconds');
+    expect(text).toMatch(/retry after 30 s\b/);
     expect(text).toMatch(/several minutes.*blocked/i);
   });
 
@@ -6504,5 +7190,400 @@ describe('hn_search_content — comment childCount (#94)', () => {
     expect(childCountDesc).toMatch(/hn_get_thread/);
 
     expect(inputProperty('view').description).toContain('childCount');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #98 — opt-in excerpt view & HN_EXCERPT_VIEW switch
+// ---------------------------------------------------------------------------
+
+describe('hn_search_content view "excerpt" (#98)', () => {
+  const LONG_WORDS = Array.from({ length: 45 }, (_, i) => (i === 24 ? 'postgres' : `tok${i}`));
+  const LONG_BODY = LONG_WORDS.join(' ');
+  const LONG_HIGHLIGHT = LONG_WORDS.map((w) => (w === 'postgres' ? '<em>postgres</em>' : w)).join(
+    ' ',
+  );
+  const EXPECTED_CENTERED = `…${LONG_WORDS.slice(12, 37).join(' ')}…`;
+  const EXPECTED_HEAD = `${LONG_WORDS.slice(0, 25).join(' ')}…`;
+
+  async function loadExcerptDisabled() {
+    vi.resetModules();
+    vi.stubEnv('HN_EXCERPT_VIEW', 'false');
+    const { getServerConfig } = await import('@/config/server-config.js');
+    getServerConfig();
+    vi.unstubAllEnvs();
+    const { searchHn: disabled } = await import(
+      '@/mcp-server/tools/definitions/search-content.tool.js'
+    );
+    const service = await import('@/services/hn/hn-service.js');
+    vi.mocked(service.getHnService).mockReturnValue({ search: mockSearch } as never);
+    return disabled;
+  }
+
+  it('registers the hn.search.excerpt_view OTel counter at module load', () => {
+    expect(registeredCounters).toContainEqual({
+      name: 'hn.search.excerpt_view',
+      description: 'hn_search_content calls requesting the excerpt view',
+      unit: '{calls}',
+    });
+  });
+
+  it('returns centered 25-word excerpt, compact metadata, criteria.view, and separated hn_get_thread pointer', async () => {
+    mockSearch.mockResolvedValue(
+      algoliaResponse({
+        hits: [
+          {
+            ...commentHit,
+            objectID: '9999897',
+            parent_id: 9996334,
+            story_id: 9996334,
+            story_title: 'Postgres discussion',
+            story_url: 'https://example.com/pg',
+            children: [10001, 10002],
+            updated_at: '2023-09-07T03:22:05Z',
+            _tags: ['comment', 'author_bob', 'story_9996334'],
+            comment_text: LONG_BODY,
+            _highlightResult: {
+              comment_text: {
+                value: LONG_HIGHLIGHT,
+                matchLevel: 'full' as const,
+                matchedWords: ['postgres'],
+              },
+            },
+          },
+        ],
+        nbHits: 1,
+        nbPages: 1,
+        parsedQuery: 'postgres',
+      }),
+    );
+
+    const result = await callSearch({ query: 'postgres', tags: 'comment', view: 'excerpt' });
+    const sc = structured(result);
+    const hit = (sc.hits as Array<Record<string, unknown>>)[0]!;
+    const text = contentText(result);
+
+    expect(hit).toMatchObject({
+      id: 9999897,
+      type: 'comment',
+      parentId: 9996334,
+      storyId: 9996334,
+      storyTitle: 'Postgres discussion',
+      storyUrl: 'https://example.com/pg',
+      childCount: 2,
+      indexUpdatedAt: '2023-09-07T03:22:05Z',
+      excerpt: EXPECTED_CENTERED,
+      highlights: { matchedWords: ['postgres'] },
+    });
+    expect(hit.text).toBeUndefined();
+    expect(JSON.parse(JSON.stringify(hit))).not.toHaveProperty('text');
+    expect(hit.highlights).not.toHaveProperty('text');
+    expect(sc.criteria).toMatchObject({ tags: 'comment', view: 'excerpt' });
+    expect(text).toContain(
+      `> \`\`\`\n> ${EXPECTED_CENTERED}\n> \`\`\`\n\nFull text: hn_get_thread with itemId 9999897\n\n> match — terms: postgres`,
+    );
+    expect(text).toContain(
+      '**criteria:** tags: comment | sort: relevance | count: 10 | view: excerpt',
+    );
+    expect(mockSearch).toHaveBeenCalledTimes(1);
+    expect(counted).toEqual([
+      {
+        name: 'hn.search.excerpt_view',
+        value: 1,
+        attributes: { 'mcp.tool.name': 'hn_search_content' },
+      },
+    ]);
+  });
+
+  it('returns short bodies (<= 25 words) whole with no ellipsis, and starts at word 0 when unhighlighted', async () => {
+    const shortBody = 'Short comment about postgres with ten words in total here.';
+    mockSearch.mockResolvedValue(
+      algoliaResponse({
+        hits: [
+          {
+            ...commentHit,
+            objectID: '101',
+            comment_text: shortBody,
+            _tags: ['comment'],
+          },
+          {
+            ...commentHit,
+            objectID: '102',
+            comment_text: LONG_BODY,
+            _tags: ['comment'],
+            _highlightResult: {
+              comment_text: { value: LONG_BODY, matchLevel: 'none' as const, matchedWords: [] },
+            },
+          },
+        ],
+        nbHits: 2,
+        nbPages: 1,
+      }),
+    );
+
+    const result = await callSearch({ tags: 'comment', view: 'excerpt' });
+    const hits = structured(result).hits as Array<Record<string, unknown>>;
+    const text = contentText(result);
+
+    expect(hits[0]!.excerpt).toBe(shortBody);
+    expect(hits[0]!.excerpt).not.toContain('…');
+    expect(hits[1]!.excerpt).toBe(EXPECTED_HEAD);
+    expect(hits[1]).not.toHaveProperty('highlights');
+    expect(text).toContain('Full text: hn_get_thread with itemId 101');
+    expect(text).toContain('Full text: hn_get_thread with itemId 102');
+  });
+
+  it('handles story_text, link-only story, job_text, link-only job, poll, pollopt, and whitespace-only body', async () => {
+    mockSearch.mockResolvedValue(
+      algoliaResponse({
+        hits: [
+          {
+            ...storyHit,
+            objectID: '201',
+            _tags: ['story'],
+            story_text: LONG_BODY,
+            _highlightResult: {
+              title: {
+                value: 'Test <em>Story</em>',
+                matchLevel: 'full' as const,
+                matchedWords: ['story'],
+              },
+              story_text: {
+                value: LONG_HIGHLIGHT,
+                matchLevel: 'full' as const,
+                matchedWords: ['postgres'],
+              },
+            },
+          },
+          {
+            ...storyHit,
+            objectID: '202',
+            _tags: ['story'],
+            story_text: null,
+          },
+          {
+            objectID: '203',
+            title: 'Job with description',
+            author: 'founder',
+            created_at: '2024-01-01T00:00:00Z',
+            _tags: ['job'],
+            job_text: LONG_BODY,
+          },
+          {
+            objectID: '204',
+            title: 'Link-only job',
+            url: 'https://example.com/jobs',
+            author: 'founder',
+            created_at: '2024-01-01T00:00:00Z',
+            _tags: ['job'],
+            job_text: '',
+          },
+          {
+            objectID: '205',
+            title: 'Poll: Favorite DB?',
+            author: 'poller',
+            created_at: '2024-01-01T00:00:00Z',
+            _tags: ['poll'],
+          },
+          {
+            objectID: '206',
+            author: 'poller',
+            created_at: '2024-01-01T00:00:00Z',
+            _tags: ['pollopt'],
+          },
+          {
+            ...commentHit,
+            objectID: '207',
+            _tags: ['comment'],
+            comment_text: '   \n\t  ',
+          },
+        ],
+        nbHits: 7,
+        nbPages: 1,
+        parsedQuery: 'postgres',
+      }),
+    );
+
+    const result = await callSearch({ query: 'postgres', view: 'excerpt' });
+    const hits = structured(result).hits as Array<Record<string, unknown>>;
+    const text = contentText(result);
+
+    /** Text story keeps highlights.title + matchedWords, extracts excerpt, omits text and highlights.text. */
+    expect(hits[0]!.excerpt).toBe(EXPECTED_CENTERED);
+    expect(hits[0]!.highlights).toEqual({
+      title: 'Test <em>Story</em>',
+      matchedWords: ['story', 'postgres'],
+    });
+    expect(hits[0]!.text).toBeUndefined();
+
+    /** Link-only story omits excerpt and emits no Full text pointer. */
+    expect(hits[1]).not.toHaveProperty('excerpt');
+    expect(text).not.toContain('Full text: hn_get_thread with itemId 202');
+
+    /** Job with job_text starts at word 0 (jobs are never highlighted). */
+    expect(hits[2]!.excerpt).toBe(EXPECTED_HEAD);
+    expect(hits[2]!.text).toBeUndefined();
+    expect(text).toContain('Full text: hn_get_thread with itemId 203');
+
+    /** Link-only job, poll, pollopt, and whitespace-only comment all omit excerpt. */
+    for (const idx of [3, 4, 5, 6]) {
+      expect(hits[idx]).not.toHaveProperty('excerpt');
+    }
+    expect(text).not.toContain('Full text: hn_get_thread with itemId 204');
+    expect(text).not.toContain('Full text: hn_get_thread with itemId 205');
+    expect(text).toContain('Option text and its poll: hn_get_thread with itemId 206');
+    expect(text).not.toContain('Full text: hn_get_thread with itemId 207');
+  });
+
+  it('never emits excerpt and never increments hn.search.excerpt_view under full or compact', async () => {
+    mockSearch.mockResolvedValue(
+      algoliaResponse({
+        hits: [{ ...commentHit, comment_text: LONG_BODY, _tags: ['comment'] }],
+        nbHits: 1,
+        nbPages: 1,
+      }),
+    );
+
+    const fullRes = structured(await callSearch({ tags: 'comment', view: 'full' }));
+    const compactRes = structured(await callSearch({ tags: 'comment', view: 'compact' }));
+
+    expect((fullRes.hits as Array<Record<string, unknown>>)[0]).not.toHaveProperty('excerpt');
+    expect((compactRes.hits as Array<Record<string, unknown>>)[0]).not.toHaveProperty('excerpt');
+    expect(counted).toEqual([]);
+  });
+
+  it('handles empty result sets and case/whitespace coercion (#938) under view "excerpt"', async () => {
+    mockSearch.mockResolvedValue(algoliaResponse({ hits: [], nbHits: 0, nbPages: 0 }));
+
+    const result = await callSearch({ tags: 'comment', view: ' EXCERPT ' });
+    const sc = structured(result);
+
+    expect(sc.hits).toEqual([]);
+    expect(sc.criteria).toMatchObject({ tags: 'comment', view: 'excerpt' });
+    expect(contentText(result)).toContain('No results.');
+    expect(contentText(result)).toContain('view: excerpt');
+    expect(counted).toHaveLength(1);
+  });
+
+  it('does not increment hn.search.excerpt_view when a call is rejected before serving results', async () => {
+    const result = await callSearch({ view: 'excerpt' });
+    expect(wireError(result).data?.reason).toBe('missing_query_or_filter');
+    expect(counted).toEqual([]);
+    expect(mockSearch).not.toHaveBeenCalled();
+  });
+
+  it('preserves Wave 1 #96 (AT&T) and #97 (rust OR go) notices alongside view "excerpt"', async () => {
+    mockSearch.mockResolvedValue(
+      algoliaResponse({
+        hits: [{ ...commentHit, comment_text: LONG_BODY, _tags: ['comment'] }],
+        nbHits: 1,
+        nbPages: 1,
+        parsedQuery: 'AT T',
+      }),
+    );
+    const att = structured(await callSearch({ query: 'AT&T', view: 'excerpt' }));
+    expect(att.criteria).toMatchObject({ view: 'excerpt' });
+    expect((att.hits as Array<Record<string, unknown>>)[0]!.excerpt).toBe(EXPECTED_HEAD);
+    expect(att.notice).toMatch(/AT&T/);
+
+    mockSearch.mockResolvedValue(
+      algoliaResponse({
+        hits: [{ ...commentHit, comment_text: LONG_BODY, _tags: ['comment'] }],
+        nbHits: 1,
+        nbPages: 1,
+        parsedQuery: 'rust or go',
+      }),
+    );
+    const bool = structured(await callSearch({ query: 'rust OR go', view: 'excerpt' }));
+    expect(bool.criteria).toMatchObject({ view: 'excerpt' });
+    expect(bool.notice).toMatch(/Boolean operators/);
+  });
+
+  it('hides and rejects excerpt without naming it anywhere in view schemas or errors under HN_EXCERPT_VIEW=false', async () => {
+    const disabled = await loadExcerptDisabled();
+
+    const inputSchema = z.toJSONSchema(disabled.input, { io: 'input' }) as {
+      properties: Record<string, { enum?: string[]; description?: string; default?: string }>;
+    };
+    expect(inputSchema.properties.view).toMatchObject({
+      type: 'string',
+      enum: ['full', 'compact'],
+      default: 'full',
+    });
+    expect(inputSchema.properties.view!.description).not.toMatch(/excerpt/i);
+
+    const enrichmentSchema = z.toJSONSchema(z.object(disabled.enrichment!)) as unknown as {
+      properties: {
+        criteria: { properties: { view: { enum?: string[]; description?: string } } };
+      };
+    };
+    expect(enrichmentSchema.properties.criteria.properties.view).toEqual({
+      type: 'string',
+      enum: ['full', 'compact'],
+      description: 'Projection applied to each hit.',
+    });
+
+    /** hits[].excerpt remains declared as an optional output field. */
+    const outputSchema = z.toJSONSchema(disabled.output) as unknown as {
+      properties: {
+        hits: { items: { properties: Record<string, unknown>; required?: string[] } };
+      };
+    };
+    expect(outputSchema.properties.hits.items.properties).toHaveProperty('excerpt');
+    expect(outputSchema.properties.hits.items.required ?? []).not.toContain('excerpt');
+
+    /** Rejects "excerpt", " EXCERPT ", and unknown "brief" without mentioning "excerpt" anywhere. */
+    for (const bad of ['excerpt', ' EXCERPT ', 'brief']) {
+      const rejected = await runToolContract(disabled, { tags: 'comment', view: bad } as never, {
+        context: { errors: disabled.errors },
+      });
+      const err = wireError(rejected);
+      expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(err.data?.reason).toBe('invalid_arguments');
+      expect(err.message).toContain('"full"|"compact"');
+      expect(err.message).not.toContain('"excerpt"');
+      const hint = (err.data?.recovery as { hint?: string } | undefined)?.hint ?? '';
+      expect(hint).toContain('"full"|"compact"');
+      expect(hint).not.toContain('"excerpt"');
+      expect(contentText(rejected)).not.toContain('"excerpt"');
+    }
+    expect(mockSearch).not.toHaveBeenCalled();
+
+    /** #72 view="" still resolves to "full" and #938 view=" COMPACT " still resolves to "compact". */
+    mockSearch.mockResolvedValue(
+      algoliaResponse({
+        hits: [{ ...commentHit, comment_text: LONG_BODY, _tags: ['comment'] }],
+        nbHits: 1,
+        nbPages: 1,
+      }),
+    );
+    const blankRes = structured(
+      await runToolContract(disabled, { tags: 'comment', view: '' } as never, {
+        context: { errors: disabled.errors },
+      }),
+    );
+    expect(blankRes.criteria).toMatchObject({ view: 'full' });
+    expect((blankRes.hits as Array<Record<string, unknown>>)[0]).not.toHaveProperty('excerpt');
+
+    const compactRes = structured(
+      await runToolContract(disabled, { tags: 'comment', view: ' COMPACT ' } as never, {
+        context: { errors: disabled.errors },
+      }),
+    );
+    expect(compactRes.criteria).toMatchObject({ view: 'compact' });
+    expect((compactRes.hits as Array<Record<string, unknown>>)[0]).not.toHaveProperty('excerpt');
+  });
+
+  it('does not parse HN_EXCERPT_VIEW at module import or schema conversion before setup()', async () => {
+    vi.resetModules();
+    vi.stubEnv('HN_EXCERPT_VIEW', 'maybe');
+    const { searchHn: fresh } = await import(
+      '@/mcp-server/tools/definitions/search-content.tool.js'
+    );
+    const schema = z.toJSONSchema(fresh.input, { io: 'input' }) as unknown as {
+      properties: { view: { enum?: string[] } };
+    };
+    expect(schema.properties.view.enum).toEqual(['full', 'compact', 'excerpt']);
+    vi.unstubAllEnvs();
   });
 });

@@ -18,6 +18,7 @@ describe('getServerConfig', () => {
     process.env = { ...originalEnv };
     delete process.env.HN_CONCURRENCY_LIMIT;
     delete process.env.HN_CLAMP_LIMITS;
+    delete process.env.HN_EXCERPT_VIEW;
   });
 
   afterEach(() => {
@@ -125,4 +126,72 @@ describe('getServerConfig', () => {
     getServerConfig();
     expect(clampsLimits()).toBe(false);
   });
+
+  it.each([
+    ['unset', undefined, true],
+    ['empty', '', true],
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: the literal placeholder a host forwards is the input under test
+    ['an unsubstituted host placeholder', '${user_config.HN_EXCERPT_VIEW}', true],
+    ['true', 'true', true],
+    ['1', '1', true],
+    ['yes', 'yes', true],
+    ['false', 'false', false],
+    ['FALSE', 'FALSE', false],
+    ['0', '0', false],
+    ['off', 'off', false],
+    ['no', 'no', false],
+  ])('reads HN_EXCERPT_VIEW %s', async (_label, value, excerptView) => {
+    if (value !== undefined) process.env.HN_EXCERPT_VIEW = value;
+    const getServerConfig = await loadConfig();
+    expect(getServerConfig().excerptView).toBe(excerptView);
+  });
+
+  it('names HN_EXCERPT_VIEW when its value is not a boolean', async () => {
+    process.env.HN_EXCERPT_VIEW = 'maybe';
+    const getServerConfig = await loadConfig();
+    expect(() => getServerConfig()).toThrow(/HN_EXCERPT_VIEW/);
+  });
+
+  it('reports excerpt view enabled until the config is parsed, then as parsed, without parsing it itself', async () => {
+    process.env.HN_EXCERPT_VIEW = 'maybe';
+    const { excerptViewEnabled, getServerConfig } = await import('@/config/server-config.js');
+    expect(excerptViewEnabled()).toBe(true);
+
+    process.env.HN_EXCERPT_VIEW = 'false';
+    expect(excerptViewEnabled()).toBe(true);
+    getServerConfig();
+    expect(excerptViewEnabled()).toBe(false);
+  });
+
+  it.each([
+    ['default true', undefined, true],
+    ['false', 'false', false],
+  ])(
+    'logs excerptView at info during initHnService (%s) via framework logger',
+    async (_label, raw, expected) => {
+      if (raw !== undefined) process.env.HN_EXCERPT_VIEW = raw;
+      const { logger } = await import('@cyanheads/mcp-ts-core/utils');
+      const infoSpy = vi.spyOn(logger, 'info');
+      const logSpy = vi.spyOn(console, 'log');
+      const errSpy = vi.spyOn(console, 'error');
+      try {
+        const { initHnService } = await import('@/services/hn/hn-service.js');
+        initHnService();
+
+        expect(infoSpy).toHaveBeenCalledWith(
+          'HN service initialized',
+          expect.objectContaining({
+            operation: 'initHnService',
+            extra: expect.objectContaining({ excerptView: expected }),
+          }),
+        );
+        expect(logSpy).not.toHaveBeenCalled();
+        expect(errSpy).not.toHaveBeenCalled();
+      } finally {
+        infoSpy.mockRestore();
+        logSpy.mockRestore();
+        errSpy.mockRestore();
+      }
+    },
+  );
 });

@@ -36,6 +36,13 @@
           "default": "true"
         },
         {
+          "name": "HN_EXCERPT_VIEW",
+          "description": "Advertise and accept view \"excerpt\" on hn_search_content. Set false to advertise and accept only \"full\" and \"compact\".",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
           "name": "MCP_LOG_LEVEL",
           "description": "Sets the minimum log level for output (e.g., 'debug', 'info', 'warning').",
           "format": "string",
@@ -70,6 +77,13 @@
         {
           "name": "HN_CLAMP_LIMITS",
           "description": "Serve a count, submissionCount, maxComments, or depth above its per-call cap at the cap. Set false to reject it and advertise the cap as the maximum.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
+          "name": "HN_EXCERPT_VIEW",
+          "description": "Advertise and accept view \"excerpt\" on hn_search_content. Set false to advertise and accept only \"full\" and \"compact\".",
           "format": "boolean",
           "isRequired": false,
           "default": "true"

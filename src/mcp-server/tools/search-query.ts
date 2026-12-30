@@ -1,18 +1,23 @@
 /**
  * @fileoverview The `query` hn_search_content sends to Algolia, built from the
- * caller's in a fixed order, with a record of every rewrite: classify the query
- * as a URL alone or not, drop a URL's scheme and `www.`, spell a URL's
- * non-ASCII characters or parentheses the other way as a suggestion to search
- * too, send paired double quotation marks as `"`, drop a hyphen glued to
- * punctuation, and measure the result in UTF-8 bytes. Each step reads
- * characters as the earlier steps left them, which is how Algolia will receive
- * them. Also reads the words and phrases Algolia excluded from the
- * `parsedQuery` it returns.
+ * caller's in a fixed order, with a record of every rewrite and search-syntax
+ * note: classify the query as a URL alone or not, drop a URL's scheme and
+ * `www.`, spell a URL's non-ASCII characters or parentheses the other way as a
+ * suggestion to search too, send paired double quotation marks as `"`, drop a
+ * hyphen glued to punctuation, measure the result in UTF-8 bytes, and outside
+ * a URL alone detect a trailing single ASCII letter (prefix-none exception),
+ * `&`/`/` compounds with a single-character side, and standalone uppercase
+ * Boolean operators (`OR`, `AND`, `NOT`). Each step reads characters as the
+ * earlier steps left them, which is how Algolia will receive them. Also reads
+ * the words and phrases Algolia excluded from the `parsedQuery` it returns.
  * @module mcp-server/tools/search-query
  */
 
 /** Algolia rejects a `query` longer than this many UTF-8 bytes. */
 export const QUERY_MAX_BYTES = 512;
+
+/** Uppercase Boolean operator words Algolia searches as required terms. */
+export type BooleanOperator = 'OR' | 'AND' | 'NOT';
 
 /** A hyphen dropped from the query, located in the query as passed in. */
 export interface DroppedHyphen {
@@ -22,10 +27,14 @@ export interface DroppedHyphen {
   index: number;
 }
 
-/** The query Algolia receives and the rewrites that produced it. */
+/** The query Algolia receives and the rewrites and notes derived from it. */
 export interface PreparedQuery {
+  /** Standalone uppercase Boolean operators outside double quotes and `urlAlone`, deduplicated in query order. */
+  booleanOperators: BooleanOperator[];
   /** UTF-8 length of `query`, the measure Algolia holds to {@link QUERY_MAX_BYTES}. */
   bytes: number;
+  /** Unquoted positive `&`/`/` alphanumeric compounds with at least one single-character side, outside `urlAlone`, deduplicated case-insensitively in query order. */
+  compounds: string[];
   /** Hyphens dropped because punctuation precedes them and a letter, mark, or number follows, in query order. */
   droppedHyphens: DroppedHyphen[];
   /** The scheme and `www.` dropped from a URL alone, as passed in. */
@@ -43,6 +52,12 @@ export interface PreparedQuery {
    * spelling, prepared as a query, would be over {@link QUERY_MAX_BYTES}.
    */
   otherSpelling?: string;
+  /**
+   * Whether the prepared query (outside `urlAlone`) ends in a single unquoted
+   * positive ASCII letter so the caller should disable prefix matching
+   * (`queryType=prefixNone`) while keeping typo tolerance on.
+   */
+  prefixNone: boolean;
   /** The string Algolia receives. */
   query: string;
   /**
@@ -90,6 +105,21 @@ const NOT_SEPARATORS = new Set(`#'.+"-’`);
 /** What may follow a hyphen for it to exclude a word: a letter, mark, or number. */
 const WORD_CHAR = /^[\p{L}\p{M}\p{N}]$/u;
 
+/** Characters immediately before a trailing ASCII letter that prevent the single-letter prefix exception. */
+const NON_PREFIX_BEFORE = /^[\p{L}\p{M}\p{N}+#'’]$/u;
+
+/** Non-ASCII whitespace test used when the ASCII fast-path does not apply. */
+const WHITESPACE = /^\s$/u;
+
+/** Combining mark test used to count base characters in a compound part. */
+const MARK = /^\p{M}$/u;
+
+/** Opening wrappers stripped around a candidate `&`/`/` compound token. */
+const COMPOUND_LEAD_WRAP = new Set('([{');
+
+/** Closing and sentence punctuation stripped around a candidate `&`/`/` compound token. */
+const COMPOUND_TRAIL_WRAP = new Set(')]}!?,;:.');
+
 const utf8Encoder = new TextEncoder();
 
 /** Non-fatal, and keeping a leading BOM, so a decode-encode round trip changes the bytes exactly when they are not UTF-8. */
@@ -113,6 +143,9 @@ export function prepareQuery(typed: string): PreparedQuery {
     respelled != null && byteLength(rewrite(respelled).query) <= QUERY_MAX_BYTES
       ? respelled
       : undefined;
+  const analysis = rewritten.urlAlone
+    ? { booleanOperators: [], compounds: [], prefixNone: false }
+    : analyzeQuery(rewritten.query);
   return {
     query: rewritten.query,
     bytes: byteLength(rewritten.query),
@@ -121,6 +154,9 @@ export function prepareQuery(typed: string): PreparedQuery {
     ...(otherSpelling != null && { otherSpelling }),
     mappedQuotePairs: rewritten.mappedQuotePairs,
     droppedHyphens: rewritten.droppedHyphens,
+    prefixNone: analysis.prefixNone,
+    compounds: analysis.compounds,
+    booleanOperators: analysis.booleanOperators,
   };
 }
 
@@ -368,4 +404,215 @@ function codePointBefore(text: string, index: number): string {
   const high = index >= 2 ? text.charCodeAt(index - 2) : 0;
   const paired = low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff;
   return text.slice(paired ? index - 2 : index - 1, index);
+}
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+}
+
+function isAsciiAlnum(code: number): boolean {
+  return isAsciiLetter(code) || (code >= 0x30 && code <= 0x39);
+}
+
+function isAsciiWhitespace(code: number): boolean {
+  return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+}
+
+interface ScannedToken {
+  end: number;
+  excluded: boolean;
+  hasClosedQuote: boolean;
+  hasCompoundSep: boolean;
+  hasWordChar: boolean;
+  op?: BooleanOperator | undefined;
+  start: number;
+}
+
+/**
+ * Single-pass linear analysis of a prepared non-URL query after quote mapping
+ * and glued-hyphen dropping: pairs straight `"` left to right (leaving any
+ * trailing unpaired `"` unquoted, matching Algolia's parser), tokenizes on
+ * unquoted whitespace, and extracts the trailing single-letter prefix
+ * exception, `&`/`/` single-character compounds, and standalone uppercase
+ * Boolean operators (`OR`, `AND`, `NOT`).
+ */
+function analyzeQuery(query: string): {
+  booleanOperators: BooleanOperator[];
+  compounds: string[];
+  prefixNone: boolean;
+} {
+  const quotes: number[] = [];
+  for (let i = query.indexOf('"'); i !== -1; i = query.indexOf('"', i + 1)) quotes.push(i);
+  if (quotes.length % 2 === 1) quotes.pop();
+
+  const tokens: ScannedToken[] = [];
+  let qIdx = 0;
+  let inQuote = false;
+  let tokStart = -1;
+  let hasClosedQuote = false;
+  let hasWordChar = false;
+  let hasCompoundSep = false;
+
+  const flush = (end: number) => {
+    if (tokStart === -1) return;
+    const len = end - tokStart;
+    /** After glued-hyphen dropping, an Algolia exclusion starts a whitespace token with a single `-`. */
+    const excluded =
+      len >= 2 && query.charCodeAt(tokStart) === 0x2d && query.charCodeAt(tokStart + 1) !== 0x2d;
+    let op: BooleanOperator | undefined;
+    if (!hasClosedQuote && len >= 2 && len <= 3) {
+      const raw = query.slice(tokStart, end);
+      if (raw === 'OR' || raw === 'AND' || raw === 'NOT') op = raw;
+    }
+    tokens.push({
+      start: tokStart,
+      end,
+      hasClosedQuote,
+      hasWordChar,
+      hasCompoundSep,
+      excluded,
+      op,
+    });
+    tokStart = -1;
+    hasClosedQuote = false;
+    hasWordChar = false;
+    hasCompoundSep = false;
+  };
+
+  for (let i = 0; i < query.length; ) {
+    if (qIdx < quotes.length && i === quotes[qIdx]) {
+      if (tokStart === -1) tokStart = i;
+      hasClosedQuote = true;
+      inQuote = !inQuote;
+      qIdx++;
+      i++;
+      continue;
+    }
+    const code = query.charCodeAt(i);
+    if (code < 0x80) {
+      if (!inQuote && isAsciiWhitespace(code)) {
+        flush(i);
+      } else {
+        if (tokStart === -1) tokStart = i;
+        if (!hasWordChar && isAsciiAlnum(code)) hasWordChar = true;
+        if (!inQuote && (code === 0x26 || code === 0x2f)) hasCompoundSep = true;
+      }
+      i++;
+      continue;
+    }
+    const ch = codePointAt(query, i);
+    if (!inQuote && WHITESPACE.test(ch)) {
+      flush(i);
+    } else {
+      if (tokStart === -1) tokStart = i;
+      if (!hasWordChar && WORD_CHAR.test(ch)) hasWordChar = true;
+    }
+    i += ch.length;
+  }
+  flush(query.length);
+
+  /** Trailing single unquoted positive ASCII letter: ends with `[A-Za-z]` on a non-excluded last token. */
+  let prefixNone = false;
+  const lastToken = tokens.at(-1);
+  if (
+    lastToken != null &&
+    !lastToken.excluded &&
+    isAsciiLetter(query.charCodeAt(query.length - 1))
+  ) {
+    const before = query.length >= 2 ? codePointBefore(query, query.length - 1) : '';
+    prefixNone = before === '' || !NON_PREFIX_BEFORE.test(before);
+  }
+
+  /** Unquoted positive `&`/`/` alphanumeric compounds with at least one single-character side. */
+  const compounds: string[] = [];
+  const seenCompounds = new Set<string>();
+  for (const token of tokens) {
+    if (token.hasClosedQuote || token.excluded || !token.hasCompoundSep) continue;
+    const compound = extractCompound(query, token.start, token.end);
+    if (compound == null) continue;
+    const key = compound.toLowerCase();
+    if (!seenCompounds.has(key)) {
+      seenCompounds.add(key);
+      compounds.push(compound);
+    }
+  }
+
+  /** Standalone uppercase `OR`/`AND` between terms and `NOT` before a term (allowing `AND NOT <term>`). */
+  const isTerm = (token: ScannedToken | undefined) =>
+    token != null && token.op == null && token.hasWordChar;
+  const rightOperand = new Array<boolean>(tokens.length).fill(false);
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    const token = tokens[i];
+    if (isTerm(token) || (token?.op === 'NOT' && rightOperand[i + 1])) {
+      rightOperand[i] = true;
+    }
+  }
+  const operators = new Set<BooleanOperator>();
+  for (const [i, { op }] of tokens.entries()) {
+    if (op === 'NOT') {
+      if (rightOperand[i + 1]) operators.add('NOT');
+    } else if (op === 'OR' || op === 'AND') {
+      if (isTerm(tokens[i - 1]) && rightOperand[i + 1]) {
+        operators.add(op);
+      }
+    }
+  }
+
+  return {
+    prefixNone,
+    compounds,
+    booleanOperators: [...operators],
+  };
+}
+
+/**
+ * Extract an `&`/`/` alphanumeric compound from `query.slice(start, end)` after
+ * stripping outer wrapper punctuation (`([{` / `)]}!?,;:.`), returning it only
+ * when every separated part is non-empty alphanumeric text and at least one
+ * part has a single base character.
+ */
+function extractCompound(query: string, start: number, end: number): string | undefined {
+  let s = start;
+  let e = end;
+  while (s < e && COMPOUND_LEAD_WRAP.has(query.charAt(s))) s++;
+  while (e > s && COMPOUND_TRAIL_WRAP.has(query.charAt(e - 1))) e--;
+  if (e - s < 3) return undefined;
+
+  let hasSep = false;
+  let hasSingle = false;
+  let partBaseChars = 0;
+  let partHasAlnum = false;
+
+  for (let i = s; i < e; ) {
+    const code = query.charCodeAt(i);
+    if (code === 0x26 || code === 0x2f) {
+      if (!partHasAlnum) return undefined;
+      if (partBaseChars === 1) hasSingle = true;
+      hasSep = true;
+      partBaseChars = 0;
+      partHasAlnum = false;
+      i++;
+      continue;
+    }
+    if (code < 0x80) {
+      if (!isAsciiAlnum(code)) return undefined;
+      partBaseChars++;
+      partHasAlnum = true;
+      i++;
+      continue;
+    }
+    const ch = codePointAt(query, i);
+    if (!WORD_CHAR.test(ch)) return undefined;
+    if (!MARK.test(ch)) {
+      partBaseChars++;
+      partHasAlnum = true;
+    } else if (!partHasAlnum) {
+      return undefined;
+    }
+    i += ch.length;
+  }
+
+  if (!hasSep || !partHasAlnum) return undefined;
+  if (partBaseChars === 1) hasSingle = true;
+  return hasSingle ? query.slice(s, e) : undefined;
 }

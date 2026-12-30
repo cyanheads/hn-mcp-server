@@ -26,6 +26,7 @@
         "NODE_ENV": "production",
         "HN_CONCURRENCY_LIMIT": "${user_config.HN_CONCURRENCY_LIMIT}",
         "HN_CLAMP_LIMITS": "${user_config.HN_CLAMP_LIMITS}",
+        "HN_EXCERPT_VIEW": "${user_config.HN_EXCERPT_VIEW}",
         "MCP_LOG_LEVEL": "${user_config.MCP_LOG_LEVEL}"
       }
     }
@@ -48,6 +49,13 @@
     "HN_CLAMP_LIMITS": {
       "title": "Clamp Limits",
       "description": "Serve a count, submissionCount, maxComments, or depth above its per-call cap at the cap. Turn off to reject it and advertise the cap as the maximum.",
+      "type": "boolean",
+      "required": false,
+      "default": true
+    },
+    "HN_EXCERPT_VIEW": {
+      "title": "Excerpt View",
+      "description": "Advertise and accept view \"excerpt\" on hn_search_content. Turn off to advertise and accept only \"full\" and \"compact\".",
       "type": "boolean",
       "required": false,
       "default": true
